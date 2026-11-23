@@ -682,6 +682,242 @@ router.get('/api/notices/:id/files', ensurePermission('dashboard'), async (req, 
   }
 });
 
+router.get('/api/notices/:id/history', ensurePermission('notices'), async (req, res) => {
+  const noticeId = Number(req.params.id);
+  if (!noticeId || !Number.isInteger(noticeId)) {
+    return res.status(400).json({ error: 'Ofício inválido.' });
+  }
+
+  try {
+    const noticeResult = await pool.query(
+      `SELECT n.id, n.notice_code, n.original_file_name, n.process_number, n.requesting_organ,
+              n.status, n.notice_type, n.created_at, n.informed_at,
+              u_created.username AS created_by_username,
+              u_informed.username AS informed_by_username,
+              COALESCE((SELECT COUNT(*) FROM domains d WHERE d.notice_id = n.id), 0) AS total_domains,
+              COALESCE((SELECT COUNT(*) FROM ips i WHERE i.notice_id = n.id), 0) AS total_ips
+       FROM notices n
+       LEFT JOIN users u_created ON u_created.id = n.uploaded_by
+       LEFT JOIN users u_informed ON u_informed.id = n.informed_by
+       WHERE n.id = $1`,
+      [noticeId]
+    );
+
+    if (noticeResult.rows.length === 0) {
+      return res.status(404).json({ error: 'Ofício não encontrado.' });
+    }
+
+    const notice = noticeResult.rows[0];
+
+    const auditResult = await pool.query(
+      `SELECT al.id, al.action, al.username_snapshot, al.ip_address, al.details, al.created_at,
+              u.username AS current_username, u.full_name AS current_full_name
+       FROM audit_logs al
+       LEFT JOIN users u ON u.id = al.user_id
+       WHERE (
+         al.details->>'noticeId' = $1::text
+         OR (al.action = 'domains.delete_by_notice' AND $2::text IS NOT NULL AND al.details->>'noticeCode' = $2::text)
+       )
+       ORDER BY al.created_at ASC, al.id ASC`,
+      [noticeId, notice.notice_code || null]
+    );
+
+    const buildTargetSummary = (details, itemLabel, verb) => {
+      const parts = [];
+      const validCount = Number(details?.validCount || 0);
+      const registeredCount = Number(details?.registeredCount || 0);
+      const invalidCount = Number(details?.invalidCount || 0);
+      if (validCount > 0) parts.push(`${validCount} ${itemLabel} ${verb}`);
+      if (registeredCount > 0) parts.push(`${registeredCount} já cadastrado(s)`);
+      if (invalidCount > 0) parts.push(`${invalidCount} inválido(s)`);
+      return parts.length > 0 ? `${parts.join(' • ')}.` : `Operação de ${itemLabel} executada.`;
+    };
+
+    const events = auditResult.rows.map((row) => {
+      const details = row.details && typeof row.details === 'object' ? row.details : {};
+      const user = row.username_snapshot || row.current_username || row.current_full_name || 'Sistema';
+      let stage = 'other';
+      let title = row.action;
+      let description = 'Evento registrado na auditoria.';
+      const meta = {};
+
+      switch (row.action) {
+        case 'notices.create': {
+          stage = 'registered';
+          title = 'Ofício cadastrado';
+          const fileCount = Number(details.fileCount || 0);
+          description = fileCount > 0
+            ? `Ofício registrado no sistema com ${fileCount} anexo(s).`
+            : 'Ofício registrado no sistema.';
+          break;
+        }
+        case 'notices.edit':
+          stage = 'edited';
+          title = 'Ofício editado';
+          description = 'Informações do ofício foram atualizadas.';
+          break;
+        case 'notices.add_files': {
+          stage = 'file';
+          title = 'Anexo(s) adicionado(s)';
+          const count = Number(details.fileCount || 1);
+          description = `${count} arquivo(s) anexado(s) ao ofício.`;
+          break;
+        }
+        case 'notices.delete_file':
+          stage = 'file_removed';
+          title = 'Anexo removido';
+          description = details.original_file_name
+            ? `Arquivo "${details.original_file_name}" removido do ofício.`
+            : 'Anexo removido do ofício.';
+          break;
+        case 'notices.add_domains':
+          stage = 'blocked';
+          title = 'Domínios bloqueados';
+          description = buildTargetSummary(details, 'domínio(s)', 'bloqueado(s)');
+          break;
+        case 'notices.unblock_domains':
+          stage = 'unblocked';
+          title = 'Domínios desbloqueados';
+          description = buildTargetSummary(details, 'domínio(s)', 'desbloqueado(s)');
+          break;
+        case 'notices.add_ips':
+          stage = 'blocked';
+          title = 'IPs bloqueados';
+          description = buildTargetSummary(details, 'IP(s)', 'bloqueado(s)');
+          break;
+        case 'notices.unblock_ips':
+          stage = 'unblocked';
+          title = 'IPs desbloqueados';
+          description = buildTargetSummary(details, 'IP(s)', 'desbloqueado(s)');
+          break;
+        case 'notices.inform':
+          stage = 'informed';
+          title = 'Ofício finalizado (Respondido)';
+          description = 'Ofício marcado como respondido.';
+          if (details.informedAt) {
+            meta.informedAt = details.informedAt;
+          }
+          break;
+        case 'reports.nslookup_start':
+          stage = 'report';
+          title = 'Relatório NSLookup iniciado';
+          description = `${Number(details.totalDomains || 0)} domínio(s) incluído(s)${details.currentVersion ? ` (versão ${details.currentVersion})` : ''}.`;
+          break;
+        case 'domains.delete_by_notice':
+          stage = 'removed';
+          title = 'Domínios removidos do ofício';
+          description = `${Number(details.affectedRows || 0)} domínio(s) removido(s).`;
+          break;
+        default:
+          break;
+      }
+
+      return {
+        id: row.id,
+        action: row.action,
+        stage,
+        title,
+        description,
+        user,
+        ipAddress: row.ip_address || null,
+        timestamp: row.created_at,
+        meta,
+      };
+    });
+
+    const hasCreateEvent = events.some((e) => e.action === 'notices.create');
+    if (!hasCreateEvent && notice.created_at) {
+      events.push({
+        id: `synthetic-create-${notice.id}`,
+        action: 'notices.create',
+        stage: 'registered',
+        title: 'Ofício cadastrado',
+        description: 'Ofício registrado no sistema.',
+        user: notice.created_by_username || 'Sistema',
+        ipAddress: null,
+        timestamp: notice.created_at,
+        meta: {},
+      });
+    }
+
+    const hasTargetEvent = events.some((e) =>
+      ['notices.add_domains', 'notices.unblock_domains', 'notices.add_ips', 'notices.unblock_ips'].includes(e.action)
+    );
+    const totalDomains = Number(notice.total_domains || 0);
+    const totalIps = Number(notice.total_ips || 0);
+    if (!hasTargetEvent && (totalDomains > 0 || totalIps > 0 || notice.status === 'blocked' || notice.status === 'unblocked')) {
+      const firstTargetRes = await pool.query(
+        `SELECT t.created_at, u.username
+         FROM (
+           SELECT created_at, created_by FROM domains WHERE notice_id = $1
+           UNION ALL
+           SELECT created_at, created_by FROM ips WHERE notice_id = $1
+         ) t
+         LEFT JOIN users u ON u.id = t.created_by
+         ORDER BY t.created_at ASC
+         LIMIT 1`,
+        [noticeId]
+      );
+      if (firstTargetRes.rows.length > 0) {
+        const isUnblock = notice.notice_type === 'unblock';
+        const targetParts = [];
+        if (totalDomains > 0) targetParts.push(`${totalDomains} domínio(s)`);
+        if (totalIps > 0) targetParts.push(`${totalIps} IP(s)`);
+        events.push({
+          id: `synthetic-target-${notice.id}`,
+          action: isUnblock ? 'notices.unblock_domains' : 'notices.add_domains',
+          stage: isUnblock ? 'unblocked' : 'blocked',
+          title: isUnblock ? 'Ofício desbloqueado' : 'Ofício bloqueado',
+          description: targetParts.length > 0
+            ? `Alvos vinculados: ${targetParts.join(' e ')}.`
+            : (isUnblock ? 'Desbloqueio aplicado ao ofício.' : 'Bloqueio aplicado ao ofício.'),
+          user: firstTargetRes.rows[0].username || 'Sistema',
+          ipAddress: null,
+          timestamp: firstTargetRes.rows[0].created_at,
+          meta: {},
+        });
+      }
+    }
+
+    const hasInformEvent = events.some((e) => e.action === 'notices.inform');
+    if (!hasInformEvent && (notice.status === 'informed' || notice.informed_at)) {
+      events.push({
+        id: `synthetic-inform-${notice.id}`,
+        action: 'notices.inform',
+        stage: 'informed',
+        title: 'Ofício finalizado (Respondido)',
+        description: 'Ofício marcado como respondido.',
+        user: notice.informed_by_username || 'Sistema',
+        ipAddress: null,
+        timestamp: notice.informed_at || notice.created_at,
+        meta: notice.informed_at ? { informedAt: notice.informed_at } : {},
+      });
+    }
+
+    events.sort((a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime());
+
+    return res.json({
+      notice: {
+        id: notice.id,
+        notice_code: notice.notice_code,
+        original_file_name: notice.original_file_name,
+        process_number: notice.process_number,
+        requesting_organ: notice.requesting_organ,
+        status: notice.status || 'registered',
+        notice_type: notice.notice_type || 'block',
+        total_domains: totalDomains,
+        total_ips: totalIps,
+        created_at: notice.created_at,
+        informed_at: notice.informed_at,
+      },
+      events,
+    });
+  } catch (error) {
+    console.error('Erro ao buscar histórico do ofício:', error);
+    return res.status(500).json({ error: 'Erro ao buscar histórico do ofício.' });
+  }
+});
+
 router.get('/api/domains/global', ensurePermission('dashboard'), async (req, res) => {
   const search = (req.query.search || '').trim();
   const page = Math.max(1, parseInt(req.query.page) || 1);

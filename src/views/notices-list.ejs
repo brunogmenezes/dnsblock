@@ -79,6 +79,146 @@
         height: auto !important;
         line-height: 1.2 !important;
       }
+
+      /* Botão de Histórico/Informações */
+      .btn-notice-history {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 5px;
+        background: #f1f5f9;
+        color: #334155;
+        border: 1px solid #cbd5e1;
+        border-radius: 6px;
+        cursor: pointer;
+        font-weight: 600;
+        transition: all 0.18s ease;
+      }
+      .btn-notice-history:hover {
+        background: #e2e8f0;
+        color: #0f172a;
+        border-color: #94a3b8;
+      }
+
+      /* Timeline do Modal de Histórico */
+      .history-milestones {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        background: #f8fafc;
+        border: 1px solid var(--line);
+        border-radius: 10px;
+        padding: 12px 16px;
+        margin-bottom: 20px;
+      }
+      .history-milestone {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        font-size: 0.82rem;
+        font-weight: 600;
+        color: var(--muted);
+      }
+      .history-milestone.done {
+        color: var(--text);
+      }
+      .history-milestone-dot {
+        width: 10px;
+        height: 10px;
+        border-radius: 50%;
+        background: #cbd5e1;
+        flex-shrink: 0;
+      }
+      .history-milestone.done.stage-registered .history-milestone-dot { background: #64748b; }
+      .history-milestone.done.stage-blocked .history-milestone-dot { background: #f59e0b; }
+      .history-milestone.done.stage-unblocked .history-milestone-dot { background: #0ea5e9; }
+      .history-milestone.done.stage-informed .history-milestone-dot { background: #16a34a; }
+      .history-milestone-line {
+        flex: 1;
+        height: 2px;
+        background: #e2e8f0;
+      }
+      .history-milestone-line.done {
+        background: #94a3b8;
+      }
+
+      .history-timeline {
+        position: relative;
+        padding-left: 26px;
+        display: flex;
+        flex-direction: column;
+        gap: 14px;
+      }
+      .history-timeline::before {
+        content: '';
+        position: absolute;
+        left: 8px;
+        top: 6px;
+        bottom: 6px;
+        width: 2px;
+        background: #e2e8f0;
+      }
+      .history-event {
+        position: relative;
+        background: #fff;
+        border: 1px solid var(--line);
+        border-radius: 10px;
+        padding: 12px 14px;
+        box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+      }
+      .history-event-dot {
+        position: absolute;
+        left: -24px;
+        top: 15px;
+        width: 12px;
+        height: 12px;
+        border-radius: 50%;
+        border: 2px solid #fff;
+        box-shadow: 0 0 0 2px #cbd5e1;
+        background: #64748b;
+      }
+      .history-event.stage-registered .history-event-dot { background: #64748b; box-shadow: 0 0 0 2px #cbd5e1; }
+      .history-event.stage-blocked .history-event-dot { background: #f59e0b; box-shadow: 0 0 0 2px #fde68a; }
+      .history-event.stage-unblocked .history-event-dot { background: #0ea5e9; box-shadow: 0 0 0 2px #bae6fd; }
+      .history-event.stage-informed .history-event-dot { background: #16a34a; box-shadow: 0 0 0 2px #bbf7d0; }
+      .history-event.stage-edited .history-event-dot { background: #6366f1; box-shadow: 0 0 0 2px #c7d2fe; }
+      .history-event.stage-file .history-event-dot { background: #0284c7; box-shadow: 0 0 0 2px #bae6fd; }
+      .history-event.stage-file_removed .history-event-dot,
+      .history-event.stage-removed .history-event-dot { background: #ef4444; box-shadow: 0 0 0 2px #fecaca; }
+      .history-event.stage-report .history-event-dot { background: #8b5cf6; box-shadow: 0 0 0 2px #ddd6fe; }
+
+      .history-event-header {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        gap: 10px;
+        margin-bottom: 4px;
+        flex-wrap: wrap;
+      }
+      .history-event-title {
+        font-weight: 700;
+        font-size: 0.9rem;
+        color: var(--text);
+      }
+      .history-event-date {
+        font-size: 0.78rem;
+        color: var(--muted);
+        white-space: nowrap;
+      }
+      .history-event-desc {
+        font-size: 0.84rem;
+        color: #475569;
+        margin: 0 0 6px;
+        line-height: 1.4;
+      }
+      .history-event-meta {
+        display: flex;
+        gap: 12px;
+        flex-wrap: wrap;
+        font-size: 0.76rem;
+        color: var(--muted);
+      }
     </style>
   </head>
   <body class="app-layout bg-grid">
@@ -394,6 +534,15 @@
                              Em: <%= notice.informed_at ? new Date(notice.informed_at).toLocaleString('pt-BR') : '-' %>
                            </div>
                         <% } %>
+                        <button type="button"
+                                class="btn-notice-history btn-action-compact"
+                                data-notice-id="<%= notice.id %>"
+                                data-notice-code="<%= notice.notice_code %>"
+                                title="Ver histórico completo de ações"
+                                style="width:100%;">
+                          <svg xmlns="http://www.w3.org/2000/svg" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"></circle><line x1="12" y1="16" x2="12" y2="12"></line><line x1="12" y1="8" x2="12.01" y2="8"></line></svg>
+                          Histórico
+                        </button>
                       </div>
                     </td>
                   </tr>
@@ -488,6 +637,36 @@
            <div style="display:flex;justify-content:space-between;"><span style="color:var(--info);font-weight:600;">Já Cadastrados:</span> <span id="result-exists" style="font-weight:700;"></span></div>
         </div>
         <button id="btn-ok-result" class="btn-primary" style="width:100%;padding:10px;">OK</button>
+      </div>
+    </div>
+
+    <!-- Modal de Histórico de Ações do Ofício -->
+    <div id="modal-notice-history" class="modal" style="display:none;position:fixed;z-index:2500;left:0;top:0;width:100vw;height:100vh;background:rgba(0,0,0,0.45);backdrop-filter:blur(4px);align-items:center;justify-content:center;">
+      <div class="modal-content" style="background:#fff;padding:28px 28px 24px;border-radius:16px;width:92%;max-width:620px;max-height:88vh;display:flex;flex-direction:column;box-shadow:0 20px 25px -5px rgba(0,0,0,0.12), 0 10px 10px -5px rgba(0,0,0,0.05);position:relative;animation:modalIn 0.25s cubic-bezier(0.16, 1, 0.3, 1);">
+        <button type="button" id="close-modal-notice-history" style="position:absolute;top:16px;right:18px;background:none;border:none;font-size:1.6rem;cursor:pointer;color:var(--muted);line-height:1;">&times;</button>
+
+        <div style="display:flex;align-items:center;gap:12px;margin-bottom:16px;padding-right:28px;">
+          <div style="width:42px;height:42px;background:#e0f2fe;color:#0369a1;border-radius:50%;display:flex;align-items:center;justify-content:center;flex-shrink:0;">
+            <svg xmlns="http://www.w3.org/2000/svg" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"></circle><line x1="12" y1="16" x2="12" y2="12"></line><line x1="12" y1="8" x2="12.01" y2="8"></line></svg>
+          </div>
+          <div>
+            <h2 style="margin:0;font-size:1.3rem;font-weight:800;color:var(--text);">Histórico do Ofício</h2>
+            <p style="margin:2px 0 0;color:var(--muted);font-size:0.9rem;">
+              Ofício: <strong id="history-notice-code" style="color:var(--text);">-</strong>
+              <span id="history-notice-status-badge" style="margin-left:8px;"></span>
+            </p>
+          </div>
+        </div>
+
+        <div id="history-milestones-container"></div>
+
+        <div id="history-timeline-body" style="overflow-y:auto;padding-right:6px;flex:1;min-height:120px;">
+          <div style="text-align:center;padding:32px 0;color:var(--muted);">Carregando histórico...</div>
+        </div>
+
+        <div style="display:flex;justify-content:flex-end;margin-top:18px;padding-top:14px;border-top:1px solid var(--line);">
+          <button type="button" id="btn-close-notice-history" class="btn-secondary" style="padding:8px 20px;">Fechar</button>
+        </div>
       </div>
     </div>
 
@@ -1430,7 +1609,141 @@
               formAddFiles.reset();
             };
 
+            // Modal de Histórico de Ações do Ofício
+            const modalNoticeHistory = document.getElementById('modal-notice-history');
+            const closeModalNoticeHistory = document.getElementById('close-modal-notice-history');
+            const btnCloseNoticeHistory = document.getElementById('btn-close-notice-history');
+            const historyNoticeCode = document.getElementById('history-notice-code');
+            const historyNoticeStatusBadge = document.getElementById('history-notice-status-badge');
+            const historyMilestonesContainer = document.getElementById('history-milestones-container');
+            const historyTimelineBody = document.getElementById('history-timeline-body');
+
+            function escapeHtml(str) {
+              if (str === null || str === undefined) return '';
+              return String(str)
+                .replace(/&/g, '&amp;')
+                .replace(/</g, '&lt;')
+                .replace(/>/g, '&gt;')
+                .replace(/"/g, '&quot;')
+                .replace(/'/g, '&#39;');
+            }
+
+            function formatDateTimePtBr(value) {
+              if (!value) return '-';
+              const d = new Date(value);
+              if (Number.isNaN(d.getTime())) return String(value);
+              return d.toLocaleString('pt-BR', {
+                day: '2-digit',
+                month: '2-digit',
+                year: 'numeric',
+                hour: '2-digit',
+                minute: '2-digit',
+                second: '2-digit'
+              });
+            }
+
+            function renderStatusBadgeHtml(status) {
+              if (status === 'informed') return '<span class="badge badge-success">Respondido</span>';
+              if (status === 'unblocked') return '<span class="badge badge-info">Desbloqueado</span>';
+              if (status === 'blocked') return '<span class="badge badge-warning">Bloqueado</span>';
+              return '<span class="badge badge-secondary">Cadastrado</span>';
+            }
+
+            function closeHistoryModal() {
+              modalNoticeHistory.style.display = 'none';
+            }
+
+            closeModalNoticeHistory.onclick = btnCloseNoticeHistory.onclick = closeHistoryModal;
+
+            document.querySelectorAll('.btn-notice-history').forEach(btn => {
+              btn.addEventListener('click', async function() {
+                const noticeId = btn.getAttribute('data-notice-id');
+                const noticeCode = btn.getAttribute('data-notice-code') || '';
+
+                historyNoticeCode.textContent = noticeCode;
+                historyNoticeStatusBadge.innerHTML = '';
+                historyMilestonesContainer.innerHTML = '';
+                historyTimelineBody.innerHTML = '<div style="text-align:center;padding:32px 0;color:var(--muted);">Carregando histórico...</div>';
+                modalNoticeHistory.style.display = 'flex';
+
+                try {
+                  const res = await fetch(`/api/notices/${noticeId}/history`);
+                  const data = await res.json();
+
+                  if (!res.ok) {
+                    throw new Error(data.error || 'Erro ao carregar histórico do ofício.');
+                  }
+
+                  const notice = data.notice || {};
+                  const events = Array.isArray(data.events) ? data.events : [];
+
+                  historyNoticeCode.textContent = notice.notice_code || noticeCode;
+                  historyNoticeStatusBadge.innerHTML = renderStatusBadgeHtml(notice.status);
+
+                  const isUnblock = notice.notice_type === 'unblock';
+                  const hasTargetDone = notice.status === 'blocked' || notice.status === 'unblocked' || notice.status === 'informed'
+                    || events.some(e => e.stage === 'blocked' || e.stage === 'unblocked');
+                  const hasInformedDone = notice.status === 'informed' || events.some(e => e.stage === 'informed');
+
+                  historyMilestonesContainer.innerHTML = `
+                    <div class="history-milestones">
+                      <div class="history-milestone done stage-registered">
+                        <span class="history-milestone-dot"></span>
+                        <span>Cadastrado</span>
+                      </div>
+                      <div class="history-milestone-line ${hasTargetDone ? 'done' : ''}"></div>
+                      <div class="history-milestone ${hasTargetDone ? 'done' : ''} ${isUnblock ? 'stage-unblocked' : 'stage-blocked'}">
+                        <span class="history-milestone-dot"></span>
+                        <span>${isUnblock ? 'Desbloqueado' : 'Bloqueado'}</span>
+                      </div>
+                      <div class="history-milestone-line ${hasInformedDone ? 'done' : ''}"></div>
+                      <div class="history-milestone ${hasInformedDone ? 'done' : ''} stage-informed">
+                        <span class="history-milestone-dot"></span>
+                        <span>Finalizado</span>
+                      </div>
+                    </div>
+                  `;
+
+                  if (events.length === 0) {
+                    historyTimelineBody.innerHTML = '<div style="text-align:center;padding:28px 0;color:var(--muted);">Nenhum evento registrado para este ofício.</div>';
+                    return;
+                  }
+
+                  const itemsHtml = events.map(ev => {
+                    const informedAtNote = ev.meta && ev.meta.informedAt
+                      ? `<div style="font-size:0.78rem;color:#15803d;margin-bottom:6px;font-weight:600;">Data da resposta informada: ${escapeHtml(formatDateTimePtBr(ev.meta.informedAt))}</div>`
+                      : '';
+                    const ipMeta = ev.ipAddress
+                      ? `<span><strong>IP:</strong> ${escapeHtml(ev.ipAddress)}</span>`
+                      : '';
+                    return `
+                      <div class="history-event stage-${escapeHtml(ev.stage || 'other')}">
+                        <span class="history-event-dot"></span>
+                        <div class="history-event-header">
+                          <span class="history-event-title">${escapeHtml(ev.title)}</span>
+                          <span class="history-event-date">${escapeHtml(formatDateTimePtBr(ev.timestamp))}</span>
+                        </div>
+                        <p class="history-event-desc">${escapeHtml(ev.description)}</p>
+                        ${informedAtNote}
+                        <div class="history-event-meta">
+                          <span><strong>Por:</strong> ${escapeHtml(ev.user || 'Sistema')}</span>
+                          ${ipMeta}
+                        </div>
+                      </div>
+                    `;
+                  }).join('');
+
+                  historyTimelineBody.innerHTML = `<div class="history-timeline">${itemsHtml}</div>`;
+                } catch (err) {
+                  historyTimelineBody.innerHTML = `<div style="text-align:center;padding:28px 0;color:var(--danger);">${escapeHtml(err.message || 'Erro ao carregar histórico.')}</div>`;
+                }
+              });
+            });
+
             window.addEventListener('click', function(event) {
+              if (event.target === modalNoticeHistory) {
+                closeHistoryModal();
+              }
               if (event.target === modalAddDomains) {
                 modalAddDomains.style.display = 'none';
                 formAddDomains.reset();
@@ -1442,6 +1755,12 @@
               if (event.target === modalInformNotice) {
                 modalInformNotice.style.display = 'none';
                 formInformNotice.reset();
+              }
+            });
+
+            document.addEventListener('keydown', function(event) {
+              if (event.key === 'Escape' && modalNoticeHistory.style.display === 'flex') {
+                closeHistoryModal();
               }
             });
       // Busca instantânea com debounce
