@@ -1497,13 +1497,17 @@
                       pdfExtractionStatus.style.background = '#fef3c7';
                       pdfExtractionStatus.style.color = '#92400e';
                       pdfExtractionStatus.style.border = '1px solid #f59e0b';
-                      pdfExtractionStatus.textContent = `IA indisponível (usando extração por Regex): ${data.aiWarning}`;
+                      pdfExtractionStatus.textContent =
+                        data.extractionMethod === 'ai'
+                          ? `Aviso (IA ${data.aiModel || 'Gemini'}): ${data.aiWarning}`
+                          : `IA indisponível (usando extração por Regex): ${data.aiWarning}`;
                     } else if (data.extractionMethod === 'ai') {
                       pdfExtractionStatus.style.display = 'block';
                       pdfExtractionStatus.style.background = '#ecfdf5';
                       pdfExtractionStatus.style.color = '#065f46';
                       pdfExtractionStatus.style.border = '1px solid #a7f3d0';
-                      pdfExtractionStatus.textContent = `Extração realizada via IA (${data.aiModel || 'Gemini'}).`;
+                      const modeNote = data.aiMode === 'pdf-multimodal' ? ' — leitura visual PDF' : '';
+                      pdfExtractionStatus.textContent = `Extração realizada via IA (${data.aiModel || 'Gemini'}${modeNote}).`;
                     }
                   }
 

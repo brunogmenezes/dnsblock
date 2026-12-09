@@ -12,6 +12,8 @@ const DEFAULT_MODEL_CANDIDATES = [
 ];
 
 const MODEL_CACHE_TTL_MS = 30 * 60 * 1000;
+const MAX_INLINE_PDF_BYTES = 19 * 1024 * 1024;
+
 let cachedModels = {
   apiKeyPrefix: null,
   expiresAt: 0,
@@ -25,6 +27,17 @@ const unavailableModels = new Set();
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * Remove marcadores de página inseridos pelo pdf-parse v2 (ex.: "-- 1 of 29 --")
+ * e caracteres de controle para medir se o PDF realmente tem camada de texto.
+ */
+function stripPdfPageMarkers(text) {
+  return String(text || '')
+    .replace(/\f/g, '\n')
+    .replace(/^\s*--\s*\d+\s+of\s+\d+\s*--\s*$/gim, '')
+    .trim();
 }
 
 function classifyGeminiError(err) {
@@ -152,7 +165,7 @@ async function discoverAvailableModels(apiKey) {
       if (liteMatch) {
         const [, maj, min] = liteMatch;
         s += 1000 + Number(maj) * 20 + Number(min || 0);
-        if (Number(maj) <= 2) s -= 400; // 2.5 está sendo descontinuado para novas chaves
+        if (Number(maj) <= 2) s -= 400;
       } else if (name === 'gemini-flash-lite-latest') {
         s += 980;
       } else if (flashMatch) {
@@ -202,7 +215,6 @@ function parseDomainsFromAIResponse(rawText) {
   const lines = cleaned.split(/\r?\n/);
 
   for (const rawLine of lines) {
-    // Divide caso a IA coloque mais de um domínio separado por vírgula/ponto-e-vírgula/espaço
     const tokens = rawLine
       .replace(/^\s*(?:[-*•]+|\d+[.)])\s*/, '')
       .split(/[\s,;]+/);
@@ -216,11 +228,9 @@ function parseDomainsFromAIResponse(rawText) {
 
       if (!candidate) continue;
 
-      // Remove protocolos (http://, https://, hxxp://, etc.) em vez de descartar a linha
       candidate = candidate.replace(/^h[tx]{2}ps?:\/\//i, '');
-      // Remove credenciais/caminho/query/fragmento/porta
       candidate = candidate.split(/[/?#]/)[0];
-      if (candidate.includes('@')) continue; // ignora e-mails
+      if (candidate.includes('@')) continue;
       candidate = candidate.replace(/:\d+$/, '');
       candidate = candidate.replace(/^\.+|\.+$/g, '');
 
@@ -233,114 +243,47 @@ function parseDomainsFromAIResponse(rawText) {
   return Array.from(new Set(results));
 }
 
-/**
- * Serviço de Extração de Domínios via IA (Google Gemini)
- * @param {string} text Texto extraído do documento
- * @param {object} [options]
- * @param {Buffer} [options.pdfBuffer] Buffer do PDF para fallback multimodal quando o PDF é escaneado
- * @returns {Promise<{ domains: string[], model: string }>}
- */
-async function extractDomainsWithAI(text, options = {}) {
-  const apiKey = (process.env.GEMINI_API_KEY || '').trim();
-  if (!apiKey) {
-    throw new Error('Chave de API do Gemini não configurada no arquivo .env.');
-  }
-
-  console.log('Iniciando extração com IA (Gemini)...');
-
-  const genAI = new GoogleGenerativeAI(apiKey);
-  const safetySettings = [
-    { category: 'HARM_CATEGORY_HARASSMENT', threshold: 'BLOCK_NONE' },
-    { category: 'HARM_CATEGORY_HATE_SPEECH', threshold: 'BLOCK_NONE' },
-    { category: 'HARM_CATEGORY_SEXUALLY_EXPLICIT', threshold: 'BLOCK_NONE' },
-    { category: 'HARM_CATEGORY_DANGEROUS_CONTENT', threshold: 'BLOCK_NONE' },
-  ];
-
-  const trimmedText = (text || '').trim();
-  const useMultimodalPdf =
-    trimmedText.length < 20 &&
-    Buffer.isBuffer(options.pdfBuffer) &&
-    options.pdfBuffer.length > 0 &&
-    options.pdfBuffer.length <= 15 * 1024 * 1024;
-
-  if (!useMultimodalPdf && trimmedText.length === 0) {
-    return { domains: [], model: 'none' };
-  }
-
-  const keyPrefix = apiKey.slice(0, 12);
-  const envModel = (process.env.GEMINI_MODEL || '').trim();
-  const discovered = await discoverAvailableModels(apiKey);
-  const stickyModel =
-    lastWorkingModel.apiKeyPrefix === keyPrefix ? lastWorkingModel.model : null;
-
-  // Monta fila: GEMINI_MODEL (.env) -> último modelo que funcionou -> descobertos -> fallback estático
-  const modelNames = Array.from(
-    new Set([
-      ...(envModel ? [envModel] : []),
-      ...(stickyModel ? [stickyModel] : []),
-      ...discovered.slice(0, 10),
-      ...DEFAULT_MODEL_CANDIDATES,
-    ])
-  ).filter((name) => !unavailableModels.has(`${keyPrefix}:${name}`));
-
-  // Limite de segurança extrema (1MB de texto)
-  const truncatedText =
-    trimmedText.length > 1000000
-      ? trimmedText.substring(0, 1000000) + '\n... [TRUNCADO POR SEGURANÇA] ...'
-      : trimmedText;
-
-  const baseInstructions = `
-Você é um assistente especializado em segurança cibernética e análise de documentos jurídicos/ofícios de bloqueio e desbloqueio DNS.
-
-Sua tarefa:
-1. Identificar todos os domínios de internet destinados ao BLOQUEIO ou DESBLOQUEIO mencionados no documento.
-2. Ignorar domínios institucionais, de sistemas judiciais ou de e-mails de autoridades (ex: google.com, pje.jus.br, anatel.gov.br, policiacivil.pe.gov.br, gov.br, jus.br, adobe.com, etc.).
-3. Corrigir quebras de linha acidentais no meio de um domínio (ex: "site.\\ncom" -> "site.com").
-4. Remover protocolos (http://, https://), caminhos (/pagina) e portas (:8080), retornando apenas o domínio/host limpo (ex: exemplo.com).
-5. Ignorar textos explicativos, datas, nomes de empresas, e-mails ou termos jurídicos que não sejam domínios alvo.
-6. Retornar APENAS a lista de domínios, um por linha, sem numeração, sem marcadores, sem blocos de código e sem explicações.
-Seja conciso e rápido.
-`.trim();
-
-  const requestContent = useMultimodalPdf
-    ? [
-        baseInstructions,
-        {
-          inlineData: {
-            mimeType: 'application/pdf',
-            data: options.pdfBuffer.toString('base64'),
-          },
-        },
-      ]
-    : `${baseInstructions}\n\nCONTEÚDO DO DOCUMENTO:\n---\n${truncatedText}\n---`;
-
+async function runGeminiCall({
+  genAI,
+  keyPrefix,
+  modelNames,
+  safetySettings,
+  requestContent,
+  modeLabel,
+}) {
   let lastClassifiedError = null;
 
   for (let i = 0; i < modelNames.length; i++) {
     const name = modelNames[i];
     const hasMoreModels = i < modelNames.length - 1;
-    const model = genAI.getGenerativeModel({ model: name, safetySettings });
-    // Se houver outros modelos na fila, em caso de 503 pula logo para o próximo sem travar em retries
+    const model = genAI.getGenerativeModel({
+      model: name,
+      safetySettings,
+      generationConfig: {
+        temperature: 0,
+        maxOutputTokens: 65536,
+      },
+    });
     const maxAttempts = hasMoreModels ? 1 : 2;
 
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
       try {
-        console.log(
-          `Chamando modelo Gemini: ${name} (modo: ${useMultimodalPdf ? 'PDF multimodal' : `${truncatedText.length} chars`})...`
-        );
+        console.log(`Chamando modelo Gemini: ${name} (modo: ${modeLabel})...`);
         const startTime = Date.now();
         const result = await model.generateContent(requestContent);
         const duration = ((Date.now() - startTime) / 1000).toFixed(1);
         const response = await result.response;
+        const finishReason = response?.candidates?.[0]?.finishReason || 'STOP';
         const rawText = response.text().trim();
         const domains = parseDomainsFromAIResponse(rawText);
+        const truncated = finishReason === 'MAX_TOKENS';
 
         lastWorkingModel = { apiKeyPrefix: keyPrefix, model: name };
 
         console.log(
-          `Resposta IA recebida do modelo ${name} em ${duration}s (${domains.length} domínios brutos).`
+          `Resposta IA recebida do modelo ${name} em ${duration}s (${domains.length} domínios brutos, finishReason: ${finishReason}).`
         );
-        return { domains, model: name };
+        return { domains, model: name, truncated, finishReason };
       } catch (err) {
         const info = classifyGeminiError(err);
         lastClassifiedError = info;
@@ -362,7 +305,6 @@ Seja conciso e rápido.
           continue;
         }
 
-        // Vai imediatamente para o próximo modelo da fila
         break;
       }
     }
@@ -375,8 +317,140 @@ Seja conciso e rápido.
   );
 }
 
+/**
+ * Serviço de Extração de Domínios via IA (Google Gemini)
+ * @param {string} text Texto extraído do documento
+ * @param {object} [options]
+ * @param {Buffer} [options.pdfBuffer] Buffer do PDF para leitura visual/multimodal (PDFs escaneados/imagem)
+ * @returns {Promise<{ domains: string[], model: string, mode: string, truncated?: boolean }>}
+ */
+async function extractDomainsWithAI(text, options = {}) {
+  const apiKey = (process.env.GEMINI_API_KEY || '').trim();
+  if (!apiKey) {
+    throw new Error('Chave de API do Gemini não configurada no arquivo .env.');
+  }
+
+  console.log('Iniciando extração com IA (Gemini)...');
+
+  const genAI = new GoogleGenerativeAI(apiKey);
+  const safetySettings = [
+    { category: 'HARM_CATEGORY_HARASSMENT', threshold: 'BLOCK_NONE' },
+    { category: 'HARM_CATEGORY_HATE_SPEECH', threshold: 'BLOCK_NONE' },
+    { category: 'HARM_CATEGORY_SEXUALLY_EXPLICIT', threshold: 'BLOCK_NONE' },
+    { category: 'HARM_CATEGORY_DANGEROUS_CONTENT', threshold: 'BLOCK_NONE' },
+  ];
+
+  const meaningfulText = stripPdfPageMarkers(text);
+  const canUseMultimodalPdf =
+    Buffer.isBuffer(options.pdfBuffer) &&
+    options.pdfBuffer.length > 0 &&
+    options.pdfBuffer.length <= MAX_INLINE_PDF_BYTES;
+
+  const pdfTooLargeForInline =
+    Buffer.isBuffer(options.pdfBuffer) && options.pdfBuffer.length > MAX_INLINE_PDF_BYTES;
+
+  if (meaningfulText.length === 0 && !canUseMultimodalPdf) {
+    if (pdfTooLargeForInline) {
+      throw new Error(
+        `PDF baseado em imagem excede o limite de ${(MAX_INLINE_PDF_BYTES / (1024 * 1024)).toFixed(0)}MB para leitura visual via IA.`
+      );
+    }
+    return { domains: [], model: 'none', mode: 'empty' };
+  }
+
+  const keyPrefix = apiKey.slice(0, 12);
+  const envModel = (process.env.GEMINI_MODEL || '').trim();
+  const discovered = await discoverAvailableModels(apiKey);
+  const stickyModel =
+    lastWorkingModel.apiKeyPrefix === keyPrefix ? lastWorkingModel.model : null;
+
+  const modelNames = Array.from(
+    new Set([
+      ...(envModel ? [envModel] : []),
+      ...(stickyModel ? [stickyModel] : []),
+      ...discovered.slice(0, 10),
+      ...DEFAULT_MODEL_CANDIDATES,
+    ])
+  ).filter((name) => !unavailableModels.has(`${keyPrefix}:${name}`));
+
+  const baseInstructions = `
+Você é um assistente especializado em segurança cibernética e análise de documentos jurídicos/ofícios de bloqueio e desbloqueio DNS.
+
+Sua tarefa:
+1. Identificar TODOS os domínios de internet destinados ao BLOQUEIO ou DESBLOQUEIO presentes em TODAS as páginas do documento, sem omitir, resumir ou pular nenhuma linha.
+2. Ignorar domínios institucionais, de sistemas judiciais ou de e-mails de autoridades (ex: google.com, pje.jus.br, anatel.gov.br, policiacivil.pe.gov.br, gov.br, jus.br, adobe.com, etc.).
+3. Corrigir quebras de linha acidentais no meio de um domínio (ex: "site.\\ncom" -> "site.com").
+4. Remover protocolos (http://, https://), caminhos (/pagina) e portas (:8080), retornando apenas o domínio/host limpo (ex: exemplo.com).
+5. Ignorar textos explicativos, datas, nomes de empresas, e-mails, números de sequência ou termos jurídicos que não sejam domínios alvo.
+6. Retornar APENAS a lista completa de domínios, um por linha, sem numeração, sem marcadores, sem blocos de código e sem explicações.
+`.trim();
+
+  const buildPdfPayload = () => [
+    baseInstructions,
+    {
+      inlineData: {
+        mimeType: 'application/pdf',
+        data: options.pdfBuffer.toString('base64'),
+      },
+    },
+  ];
+
+  // Se não há texto real (ex.: PDF composto por imagens/escaneado, onde pdf-parse retorna apenas "-- 1 of N --"),
+  // envia o PDF diretamente para leitura multimodal pelo Gemini.
+  if (meaningfulText.length < 50 && canUseMultimodalPdf) {
+    const sizeMb = (options.pdfBuffer.length / (1024 * 1024)).toFixed(2);
+    console.log(
+      `PDF sem camada de texto útil (${meaningfulText.length} chars após limpar marcadores). Usando leitura visual/multimodal (${sizeMb} MB)...`
+    );
+    const pdfRes = await runGeminiCall({
+      genAI,
+      keyPrefix,
+      modelNames,
+      safetySettings,
+      requestContent: buildPdfPayload(),
+      modeLabel: `PDF multimodal ${sizeMb}MB`,
+    });
+    return { ...pdfRes, mode: 'pdf-multimodal' };
+  }
+
+  // Modo texto normal
+  const truncatedText =
+    meaningfulText.length > 1000000
+      ? meaningfulText.substring(0, 1000000) + '\n... [TRUNCADO POR SEGURANÇA] ...'
+      : meaningfulText;
+
+  const textRes = await runGeminiCall({
+    genAI,
+    keyPrefix,
+    modelNames,
+    safetySettings,
+    requestContent: `${baseInstructions}\n\nCONTEÚDO DO DOCUMENTO:\n---\n${truncatedText}\n---`,
+    modeLabel: `${truncatedText.length} chars`,
+  });
+
+  // Fallback para PDFs híbridos (ex.: capa/rodapé com texto selecionável + tabela escaneada como imagem)
+  if (textRes.domains.length === 0 && canUseMultimodalPdf) {
+    const sizeMb = (options.pdfBuffer.length / (1024 * 1024)).toFixed(2);
+    console.log(
+      `Extração por texto retornou 0 domínios. Tentando leitura visual/multimodal do PDF (${sizeMb} MB)...`
+    );
+    const pdfRes = await runGeminiCall({
+      genAI,
+      keyPrefix,
+      modelNames,
+      safetySettings,
+      requestContent: buildPdfPayload(),
+      modeLabel: `PDF multimodal fallback ${sizeMb}MB`,
+    });
+    return { ...pdfRes, mode: 'pdf-multimodal' };
+  }
+
+  return { ...textRes, mode: 'text' };
+}
+
 module.exports = {
   extractDomainsWithAI,
   discoverAvailableModels,
   parseDomainsFromAIResponse,
+  stripPdfPageMarkers,
 };

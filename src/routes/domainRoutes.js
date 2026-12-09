@@ -2491,6 +2491,7 @@ async function runDomainExtractionPipeline(rawText, { isExcel = false, pdfBuffer
   let rawDomains = [];
   let usedAI = false;
   let aiModel = null;
+  let aiMode = null;
   let aiWarning = null;
 
   if ((process.env.GEMINI_API_KEY || '').trim()) {
@@ -2498,7 +2499,12 @@ async function runDomainExtractionPipeline(rawText, { isExcel = false, pdfBuffer
       const aiResult = await extractDomainsWithAI(text, { pdfBuffer });
       rawDomains = aiResult.domains || [];
       aiModel = aiResult.model || null;
+      aiMode = aiResult.mode || null;
       usedAI = true;
+      if (aiResult.truncated) {
+        aiWarning =
+          'O documento é muito extenso e a resposta da IA atingiu o limite máximo de saída (MAX_TOKENS). Confira se os últimos domínios foram incluídos.';
+      }
     } catch (aiErr) {
       aiWarning = aiErr.message || 'Falha na comunicação com a IA.';
       console.warn('IA falhou, usando Regex fallback:', aiWarning);
@@ -2515,6 +2521,7 @@ async function runDomainExtractionPipeline(rawText, { isExcel = false, pdfBuffer
     domains,
     extractionMethod: usedAI ? 'ai' : 'regex',
     aiModel,
+    aiMode,
     aiWarning,
   };
 }
@@ -2543,6 +2550,7 @@ router.post('/api/domains/extract-pdf', ensureAuthenticated, memoryUpload.single
       domains: result.domains,
       extractionMethod: result.extractionMethod,
       aiModel: result.aiModel,
+      aiMode: result.aiMode,
       aiWarning: result.aiWarning,
     });
   } catch (error) {
@@ -2591,6 +2599,7 @@ router.post('/api/domains/extract-from-attachment', ensurePermission('dashboard'
       domains: result.domains,
       extractionMethod: result.extractionMethod,
       aiModel: result.aiModel,
+      aiMode: result.aiMode,
       aiWarning: result.aiWarning,
     });
   } catch (error) {
