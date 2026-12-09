@@ -1,11 +1,14 @@
 const { GoogleGenerativeAI } = require('@google/generative-ai');
 
 const DEFAULT_MODEL_CANDIDATES = [
-  'gemini-flash-latest',
-  'gemini-2.5-flash',
-  'gemini-2.5-flash-lite',
+  'gemini-3.5-flash-lite',
   'gemini-flash-lite-latest',
-  'gemini-2.5-pro',
+  'gemini-3.1-flash-lite',
+  'gemini-3.5-flash',
+  'gemini-3.6-flash',
+  'gemini-3.7-flash',
+  'gemini-3.8-flash',
+  'gemini-flash-latest',
 ];
 
 const MODEL_CACHE_TTL_MS = 30 * 60 * 1000;
@@ -14,6 +17,11 @@ let cachedModels = {
   expiresAt: 0,
   models: [],
 };
+let lastWorkingModel = {
+  apiKeyPrefix: null,
+  model: null,
+};
+const unavailableModels = new Set();
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -93,7 +101,7 @@ function classifyGeminiError(err) {
 }
 
 /**
- * Consulta ListModels para descobrir modelos flash/pro realmente disponíveis
+ * Consulta ListModels para descobrir modelos de texto flash/flash-lite realmente disponíveis
  * para a chave atual (evita falhas 404 quando o Google aposenta versões antigas).
  */
 async function discoverAvailableModels(apiKey) {
@@ -129,17 +137,30 @@ async function discoverAvailableModels(apiKey) {
           m.supportedGenerationMethods.includes('generateContent') &&
           typeof m.name === 'string' &&
           /^models\/gemini-/i.test(m.name) &&
-          !/embedding|imagen|veo|tts|audio|live|computer-use|robotics|deep-research/i.test(m.name)
+          !/embedding|imagen|image|veo|tts|audio|live|computer-use|robotics|deep-research|transcribe|nano-banana|customtools/i.test(
+            m.name
+          )
       )
       .map((m) => m.name.replace(/^models\//, ''));
 
-    // Prioriza modelos flash estáveis/recentes, depois flash-lite, depois pro
+    // Prioriza flash-lite recentes (rápidos, estáveis e menos sujeitos a 503), depois flash recentes, depois pro
     const score = (name) => {
       let s = 0;
-      if (name === 'gemini-flash-latest') s += 1000;
-      else if (/^gemini-(\d+)(?:\.(\d+))?-flash$/i.test(name)) {
-        const [, maj, min] = name.match(/^gemini-(\d+)(?:\.(\d+))?-flash$/i);
+      const liteMatch = name.match(/^gemini-(\d+)(?:\.(\d+))?-flash-lite$/i);
+      const flashMatch = name.match(/^gemini-(\d+)(?:\.(\d+))?-flash$/i);
+
+      if (liteMatch) {
+        const [, maj, min] = liteMatch;
+        s += 1000 + Number(maj) * 20 + Number(min || 0);
+        if (Number(maj) <= 2) s -= 400; // 2.5 está sendo descontinuado para novas chaves
+      } else if (name === 'gemini-flash-lite-latest') {
+        s += 980;
+      } else if (flashMatch) {
+        const [, maj, min] = flashMatch;
         s += 800 + Number(maj) * 20 + Number(min || 0);
+        if (Number(maj) <= 2) s -= 400;
+      } else if (name === 'gemini-flash-latest') {
+        s += 780;
       } else if (/flash-lite/i.test(name)) {
         s += 600;
       } else if (/flash/i.test(name)) {
@@ -147,7 +168,7 @@ async function discoverAvailableModels(apiKey) {
       } else if (/pro/i.test(name)) {
         s += 300;
       }
-      if (/preview|exp/i.test(name)) s -= 150;
+      if (/preview|exp/i.test(name)) s -= 200;
       return s;
     };
 
@@ -246,16 +267,21 @@ async function extractDomainsWithAI(text, options = {}) {
     return { domains: [], model: 'none' };
   }
 
-  // Monta lista ordenada de modelos: GEMINI_MODEL (.env) -> descobertos via ListModels -> fallback estático
+  const keyPrefix = apiKey.slice(0, 12);
   const envModel = (process.env.GEMINI_MODEL || '').trim();
   const discovered = await discoverAvailableModels(apiKey);
+  const stickyModel =
+    lastWorkingModel.apiKeyPrefix === keyPrefix ? lastWorkingModel.model : null;
+
+  // Monta fila: GEMINI_MODEL (.env) -> último modelo que funcionou -> descobertos -> fallback estático
   const modelNames = Array.from(
     new Set([
       ...(envModel ? [envModel] : []),
-      ...discovered.slice(0, 6),
+      ...(stickyModel ? [stickyModel] : []),
+      ...discovered.slice(0, 10),
       ...DEFAULT_MODEL_CANDIDATES,
     ])
-  );
+  ).filter((name) => !unavailableModels.has(`${keyPrefix}:${name}`));
 
   // Limite de segurança extrema (1MB de texto)
   const truncatedText =
@@ -290,14 +316,17 @@ Seja conciso e rápido.
 
   let lastClassifiedError = null;
 
-  for (const name of modelNames) {
+  for (let i = 0; i < modelNames.length; i++) {
+    const name = modelNames[i];
+    const hasMoreModels = i < modelNames.length - 1;
     const model = genAI.getGenerativeModel({ model: name, safetySettings });
-    const maxAttempts = 2;
+    // Se houver outros modelos na fila, em caso de 503 pula logo para o próximo sem travar em retries
+    const maxAttempts = hasMoreModels ? 1 : 2;
 
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
       try {
         console.log(
-          `Chamando modelo Gemini: ${name} (tentativa ${attempt}/${maxAttempts}, modo: ${useMultimodalPdf ? 'PDF multimodal' : `${truncatedText.length} chars`})...`
+          `Chamando modelo Gemini: ${name} (modo: ${useMultimodalPdf ? 'PDF multimodal' : `${truncatedText.length} chars`})...`
         );
         const startTime = Date.now();
         const result = await model.generateContent(requestContent);
@@ -306,6 +335,8 @@ Seja conciso e rápido.
         const rawText = response.text().trim();
         const domains = parseDomainsFromAIResponse(rawText);
 
+        lastWorkingModel = { apiKeyPrefix: keyPrefix, model: name };
+
         console.log(
           `Resposta IA recebida do modelo ${name} em ${duration}s (${domains.length} domínios brutos).`
         );
@@ -313,10 +344,15 @@ Seja conciso e rápido.
       } catch (err) {
         const info = classifyGeminiError(err);
         lastClassifiedError = info;
-        console.warn(`Modelo ${name} falhou (tentativa ${attempt}): ${info.rawMessage}`);
+        console.warn(`Modelo ${name} falhou: ${info.rawMessage}`);
 
         if (info.fatal) {
           throw new Error(info.userMessage);
+        }
+
+        if (info.notFound) {
+          unavailableModels.add(`${keyPrefix}:${name}`);
+          break;
         }
 
         if (info.retryable && attempt < maxAttempts) {
@@ -326,7 +362,7 @@ Seja conciso e rápido.
           continue;
         }
 
-        // Vai para o próximo modelo da lista
+        // Vai imediatamente para o próximo modelo da fila
         break;
       }
     }
