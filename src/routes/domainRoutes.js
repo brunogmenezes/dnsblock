@@ -2402,6 +2402,123 @@ const memoryUpload = multer({
   limits: { fileSize: 10 * 1024 * 1024 } // Limite de 10MB para PDFs
 });
 
+const NON_DOMAIN_EXTENSIONS = new Set([
+  'pdf', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'odt', 'ods', 'rtf',
+  'txt', 'csv', 'json', 'xml', 'yaml', 'yml', 'ini', 'log', 'md',
+  'png', 'jpg', 'jpeg', 'gif', 'bmp', 'svg', 'webp', 'ico', 'tif', 'tiff',
+  'zip', 'rar', '7z', 'tar', 'gz', 'bz2',
+  'mp3', 'mp4', 'avi', 'mov', 'mkv', 'wav',
+  'exe', 'dll', 'bin', 'sh', 'bat', 'msi', 'apk',
+  'js', 'mjs', 'cjs', 'ts', 'css', 'scss', 'html', 'htm', 'php', 'asp', 'aspx', 'jsp', 'py', 'java', 'sql',
+]);
+
+const INSTITUTIONAL_DOMAIN_NOISE = [
+  'policiacivil.pe.gov.br',
+  'anatel.gov.br',
+  'google.com',
+  'adobe.com',
+  'gov.br',
+  'jus.br',
+  'mp.br',
+  'w3.org',
+  'schemas.openxmlformats.org',
+  'schemas.microsoft.com',
+  'purl.org',
+];
+
+function sanitizeExtractedText(rawText, { isExcel = false } = {}) {
+  let text = String(rawText || '').replace(/\r\n/g, '\n');
+
+  if (!isExcel) {
+    // Corrige apenas quebras de linha no meio de domínios (ex: "site.\ncom", "site\n.com", "meu-\nsite.com")
+    // sem colar domínios que estão em linhas separadas.
+    text = text
+      .replace(/([a-z0-9-][.-])\n[ \t]*([a-z0-9])/g, '$1$2')
+      .replace(/([a-z0-9])\n[ \t]*(\.[a-z]{2,})/gi, '$1$2');
+  }
+
+  return text;
+}
+
+function extractDomainsWithRegex(text) {
+  // Remove endereços de e-mail para não capturar o domínio após o @ (nem subdomínios dele)
+  const textWithoutEmails = String(text || '').replace(
+    /[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,24}/gi,
+    ' '
+  );
+  // Consome URLs completas de uma vez (evitando capturar falsos domínios dentro do caminho da URL)
+  const domainRegex =
+    /(?:https?:\/\/[a-z0-9.-]+(?::\d+)?(?:\/[^\s"'<>()]*)?|\b(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,24}\b)/gi;
+  return textWithoutEmails.match(domainRegex) || [];
+}
+
+function normalizeAndFilterExtractedDomains(rawDomains, { usedAI = false } = {}) {
+  const normalizedSet = new Set();
+
+  for (const raw of rawDomains || []) {
+    if (!raw || typeof raw !== 'string') continue;
+    let domain = raw
+      .trim()
+      .toLowerCase()
+      .replace(/^h[tx]{2}ps?:\/\//i, '')
+      .split(/[/?#]/)[0]
+      .replace(/:\d+$/, '')
+      .replace(/^\.+|\.+$/g, '');
+
+    if (!domain || domain.includes('@')) continue;
+    normalizedSet.add(domain);
+  }
+
+  return Array.from(normalizedSet).filter((d) => {
+    const parts = d.split('.');
+    const tld = parts[parts.length - 1];
+
+    if (!usedAI && NON_DOMAIN_EXTENSIONS.has(tld)) {
+      return false;
+    }
+
+    const isBlacklisted = INSTITUTIONAL_DOMAIN_NOISE.some(
+      (noise) => d === noise || d.endsWith(`.${noise}`)
+    );
+
+    return !isBlacklisted && isValidDomain(d);
+  });
+}
+
+async function runDomainExtractionPipeline(rawText, { isExcel = false, pdfBuffer = null } = {}) {
+  const text = sanitizeExtractedText(rawText, { isExcel });
+
+  let rawDomains = [];
+  let usedAI = false;
+  let aiModel = null;
+  let aiWarning = null;
+
+  if ((process.env.GEMINI_API_KEY || '').trim()) {
+    try {
+      const aiResult = await extractDomainsWithAI(text, { pdfBuffer });
+      rawDomains = aiResult.domains || [];
+      aiModel = aiResult.model || null;
+      usedAI = true;
+    } catch (aiErr) {
+      aiWarning = aiErr.message || 'Falha na comunicação com a IA.';
+      console.warn('IA falhou, usando Regex fallback:', aiWarning);
+      rawDomains = extractDomainsWithRegex(text);
+    }
+  } else {
+    aiWarning = 'GEMINI_API_KEY não configurada no servidor. Extração executada via Regex.';
+    rawDomains = extractDomainsWithRegex(text);
+  }
+
+  const domains = normalizeAndFilterExtractedDomains(rawDomains, { usedAI });
+
+  return {
+    domains,
+    extractionMethod: usedAI ? 'ai' : 'regex',
+    aiModel,
+    aiWarning,
+  };
+}
+
 // Rota para extrair domínios de um arquivo PDF
 router.post('/api/domains/extract-pdf', ensureAuthenticated, memoryUpload.single('pdfFile'), async (req, res) => {
   if (!req.file) {
@@ -2412,56 +2529,21 @@ router.post('/api/domains/extract-pdf', ensureAuthenticated, memoryUpload.single
     const dataBuffer = req.file.buffer;
     const parser = new PDFParse({ data: dataBuffer });
     const data = await parser.getText();
-    let text = data.text;
+    const rawText = data.text;
     await parser.destroy();
 
-    // Inteligência para lidar com quebras de linha no meio de domínios (comum em tabelas de PDF)
-    // Se uma linha termina com letra/número e a próxima começa sem espaço, nós as unimos.
-    text = text.replace(/([a-z0-9.-])\n\s*([a-z0-9.-])/gi, '$1$2');
-
-    // Tenta extrair com IA se a chave estiver configurada, senão usa o Regex antigo
-    let finalDomains = [];
-    if (process.env.GEMINI_API_KEY) {
-      try {
-        finalDomains = await extractDomainsWithAI(text);
-      } catch (aiErr) {
-        console.warn('IA falhou, usando Regex fallback:', aiErr.message);
-        const domainRegex = /\b(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,}\b/gi;
-        finalDomains = text.match(domainRegex) || [];
-      }
-    } else {
-      const domainRegex = /\b(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,}\b/gi;
-      finalDomains = text.match(domainRegex) || [];
-    }
-
-    const VALID_TLDS = [
-      'com', 'br', 'net', 'org', 'info', 'site', 'top', 'xyz', 'online', 'biz', 'club', 'link', 
-      'icu', 'live', 'shop', 'vip', 'work', 'pro', 'fun', 'me', 'tv', 'app', 'dev', 'tech', 
-      'store', 'art', 'cloud', 'click', 'monster', 'buzz', 'best', 'bid', 'date', 'download', 
-      'faith', 'loan', 'party', 'race', 'review', 'stream', 'trade', 'webcam', 'win', 'space', 
-      'website', 'host', 'press', 'news', 'design', 'expert', 'agency', 'group', 'company', 'world'
-    ];
-
-    const foundDomains = Array.from(new Set(finalDomains.map(d => d.toLowerCase().replace(/^https?:\/\//, '').split('/')[0])));
-
-    const filteredDomains = foundDomains.filter(d => {
-      const parts = d.split('.');
-      const tld = parts[parts.length - 1];
-      
-      const isBlacklisted = [
-        'policiacivil.pe.gov.br',
-        'google.com',
-        'adobe.com',
-        'gov.br'
-      ].some(noise => d.endsWith(noise));
-      
-      return (VALID_TLDS.includes(tld) || process.env.GEMINI_API_KEY) && !isBlacklisted && isValidDomain(d);
+    const result = await runDomainExtractionPipeline(rawText, {
+      isExcel: false,
+      pdfBuffer: dataBuffer,
     });
 
-    return res.json({ 
-      success: true, 
-      count: filteredDomains.length,
-      domains: filteredDomains 
+    return res.json({
+      success: true,
+      count: result.domains.length,
+      domains: result.domains,
+      extractionMethod: result.extractionMethod,
+      aiModel: result.aiModel,
+      aiWarning: result.aiWarning,
     });
   } catch (error) {
     console.error('Erro ao processar PDF:', error);
@@ -2476,76 +2558,46 @@ router.post('/api/domains/extract-from-attachment', ensurePermission('dashboard'
 
     const fileRes = await pool.query('SELECT stored_file_name, original_file_name FROM notice_files WHERE id = $1', [fileId]);
     if (fileRes.rows.length === 0) return res.status(404).json({ error: 'Arquivo não encontrado.' });
-    
+
     const filePath = path.join(uploadsDir, fileRes.rows[0].stored_file_name);
     if (!fs.existsSync(filePath)) return res.status(404).json({ error: 'Arquivo físico não encontrado no servidor.' });
 
-    let text = '';
-    const isExcel = fileRes.rows[0].original_file_name.toLowerCase().endsWith('.xlsx') || 
-                  fileRes.rows[0].original_file_name.toLowerCase().endsWith('.xls');
+    let rawText = '';
+    let pdfBuffer = null;
+    const isExcel =
+      fileRes.rows[0].original_file_name.toLowerCase().endsWith('.xlsx') ||
+      fileRes.rows[0].original_file_name.toLowerCase().endsWith('.xls');
 
     if (isExcel) {
       const workbook = XLSX.readFile(filePath);
       // Extrai texto de todas as planilhas
-      workbook.SheetNames.forEach(sheetName => {
+      workbook.SheetNames.forEach((sheetName) => {
         const worksheet = workbook.Sheets[sheetName];
-        text += XLSX.utils.sheet_to_txt(worksheet) + '\n';
+        rawText += XLSX.utils.sheet_to_txt(worksheet) + '\n';
       });
     } else {
-      const dataBuffer = fs.readFileSync(filePath);
-      const parser = new PDFParse({ data: dataBuffer });
+      pdfBuffer = fs.readFileSync(filePath);
+      const parser = new PDFParse({ data: pdfBuffer });
       const data = await parser.getText();
-      text = data.text;
+      rawText = data.text;
       await parser.destroy();
     }
 
-    // Inteligência para lidar com quebras de linha no meio de domínios (comum em tabelas de PDF)
-    text = text.replace(/([a-z0-9.-])\n\s*([a-z0-9.-])/gi, '$1$2');
+    const result = await runDomainExtractionPipeline(rawText, { isExcel, pdfBuffer });
 
-    let finalDomains = [];
-    if (process.env.GEMINI_API_KEY) {
-      try {
-        finalDomains = await extractDomainsWithAI(text);
-      } catch (aiErr) {
-        console.warn('IA falhou, usando Regex fallback:', aiErr.message);
-        const domainRegex = /\b(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,}\b/gi;
-        finalDomains = text.match(domainRegex) || [];
-      }
-    } else {
-      const domainRegex = /\b(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,}\b/gi;
-      finalDomains = text.match(domainRegex) || [];
-    }
-
-    const VALID_TLDS = [
-      'com', 'br', 'net', 'org', 'info', 'site', 'top', 'xyz', 'online', 'biz', 'club', 'link', 
-      'icu', 'live', 'shop', 'vip', 'work', 'pro', 'fun', 'me', 'tv', 'app', 'dev', 'tech', 
-      'store', 'art', 'cloud', 'click', 'monster', 'buzz', 'best', 'bid', 'date', 'download', 
-      'faith', 'loan', 'party', 'race', 'review', 'stream', 'trade', 'webcam', 'win', 'space', 
-      'website', 'host', 'press', 'news', 'design', 'expert', 'agency', 'group', 'company', 'world'
-    ];
-
-    const foundDomains = Array.from(new Set(finalDomains.map(d => d.toLowerCase().replace(/^https?:\/\//, '').split('/')[0])));
-
-    const filteredDomains = foundDomains.filter(d => {
-      const parts = d.split('.');
-      const tld = parts[parts.length - 1];
-      
-      const isBlacklisted = [
-        'policiacivil.pe.gov.br',
-        'google.com',
-        'adobe.com',
-        'gov.br'
-      ].some(noise => d.endsWith(noise));
-      
-      return (VALID_TLDS.includes(tld) || process.env.GEMINI_API_KEY) && !isBlacklisted && isValidDomain(d);
+    return res.json({
+      success: true,
+      count: result.domains.length,
+      domains: result.domains,
+      extractionMethod: result.extractionMethod,
+      aiModel: result.aiModel,
+      aiWarning: result.aiWarning,
     });
-
-    return res.json({ success: true, domains: filteredDomains });
   } catch (error) {
     console.error('ERRO CRÍTICO NO PROCESSO DE EXTRAÇÃO:', error);
-    return res.status(500).json({ 
-      error: 'Falha ao processar o arquivo.', 
-      details: error.message 
+    return res.status(500).json({
+      error: 'Falha ao processar o arquivo.',
+      details: error.message,
     });
   }
 });

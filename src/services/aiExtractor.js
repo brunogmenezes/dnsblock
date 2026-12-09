@@ -1,91 +1,346 @@
 const { GoogleGenerativeAI } = require('@google/generative-ai');
 
+const DEFAULT_MODEL_CANDIDATES = [
+  'gemini-flash-latest',
+  'gemini-2.5-flash',
+  'gemini-2.5-flash-lite',
+  'gemini-flash-lite-latest',
+  'gemini-2.5-pro',
+];
+
+const MODEL_CACHE_TTL_MS = 30 * 60 * 1000;
+let cachedModels = {
+  apiKeyPrefix: null,
+  expiresAt: 0,
+  models: [],
+};
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function classifyGeminiError(err) {
+  const message = String(err?.message || err || '');
+  const status = err?.status || err?.statusCode || null;
+
+  if (
+    status === 402 ||
+    /\[402\b|Payment Required|prepayment credits are depleted|billing/i.test(message)
+  ) {
+    return {
+      fatal: true,
+      retryable: false,
+      userMessage:
+        'Créditos/faturamento da API do Gemini esgotados (erro 402). Verifique o billing no Google AI Studio.',
+      rawMessage: message,
+    };
+  }
+
+  if (
+    status === 401 ||
+    status === 403 ||
+    /\[401\b|\[403\b|API_KEY_INVALID|API key not valid|PERMISSION_DENIED|unregistered callers/i.test(
+      message
+    )
+  ) {
+    return {
+      fatal: true,
+      retryable: false,
+      userMessage:
+        'Chave da API do Gemini inválida ou sem permissão (erro 401/403). Verifique GEMINI_API_KEY no .env.',
+      rawMessage: message,
+    };
+  }
+
+  if (
+    status === 429 ||
+    status === 500 ||
+    status === 502 ||
+    status === 503 ||
+    status === 504 ||
+    /\[429\b|\[500\b|\[502\b|\[503\b|\[504\b|high demand|Service Unavailable|RESOURCE_EXHAUSTED|temporarily unavailable|overloaded/i.test(
+      message
+    )
+  ) {
+    return {
+      fatal: false,
+      retryable: true,
+      userMessage:
+        'A API do Gemini está temporariamente sobrecarregada ou com limite de taxa atingido (429/503).',
+      rawMessage: message,
+    };
+  }
+
+  if (
+    status === 404 ||
+    /\[404\b|not found|no longer available|not supported for generateContent/i.test(message)
+  ) {
+    return {
+      fatal: false,
+      retryable: false,
+      notFound: true,
+      userMessage: 'Modelo do Gemini não encontrado ou descontinuado (404).',
+      rawMessage: message,
+    };
+  }
+
+  return {
+    fatal: false,
+    retryable: false,
+    userMessage: `Falha na comunicação com a API do Gemini: ${message}`,
+    rawMessage: message,
+  };
+}
+
+/**
+ * Consulta ListModels para descobrir modelos flash/pro realmente disponíveis
+ * para a chave atual (evita falhas 404 quando o Google aposenta versões antigas).
+ */
+async function discoverAvailableModels(apiKey) {
+  const keyPrefix = apiKey.slice(0, 12);
+  if (
+    cachedModels.apiKeyPrefix === keyPrefix &&
+    Date.now() < cachedModels.expiresAt &&
+    cachedModels.models.length > 0
+  ) {
+    return cachedModels.models;
+  }
+
+  try {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 8000);
+    const res = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(apiKey)}`,
+      { signal: controller.signal }
+    );
+    clearTimeout(timeout);
+
+    if (!res.ok) {
+      return [];
+    }
+
+    const data = await res.json();
+    const rawModels = Array.isArray(data?.models) ? data.models : [];
+
+    const candidates = rawModels
+      .filter(
+        (m) =>
+          Array.isArray(m.supportedGenerationMethods) &&
+          m.supportedGenerationMethods.includes('generateContent') &&
+          typeof m.name === 'string' &&
+          /^models\/gemini-/i.test(m.name) &&
+          !/embedding|imagen|veo|tts|audio|live|computer-use|robotics|deep-research/i.test(m.name)
+      )
+      .map((m) => m.name.replace(/^models\//, ''));
+
+    // Prioriza modelos flash estáveis/recentes, depois flash-lite, depois pro
+    const score = (name) => {
+      let s = 0;
+      if (name === 'gemini-flash-latest') s += 1000;
+      else if (/^gemini-(\d+)(?:\.(\d+))?-flash$/i.test(name)) {
+        const [, maj, min] = name.match(/^gemini-(\d+)(?:\.(\d+))?-flash$/i);
+        s += 800 + Number(maj) * 20 + Number(min || 0);
+      } else if (/flash-lite/i.test(name)) {
+        s += 600;
+      } else if (/flash/i.test(name)) {
+        s += 500;
+      } else if (/pro/i.test(name)) {
+        s += 300;
+      }
+      if (/preview|exp/i.test(name)) s -= 150;
+      return s;
+    };
+
+    const sorted = Array.from(new Set(candidates)).sort((a, b) => score(b) - score(a));
+
+    if (sorted.length > 0) {
+      cachedModels = {
+        apiKeyPrefix: keyPrefix,
+        expiresAt: Date.now() + MODEL_CACHE_TTL_MS,
+        models: sorted,
+      };
+    }
+
+    return sorted;
+  } catch (err) {
+    console.warn('Não foi possível consultar ListModels do Gemini:', err.message);
+    return [];
+  }
+}
+
+function parseDomainsFromAIResponse(rawText) {
+  if (!rawText) return [];
+
+  const cleaned = rawText
+    .replace(/```[\s\S]*?```/g, (block) =>
+      block.replace(/^```[^\n]*\n?/, '').replace(/```$/, '')
+    )
+    .replace(/`/g, '');
+
+  const results = [];
+  const lines = cleaned.split(/\r?\n/);
+
+  for (const rawLine of lines) {
+    // Divide caso a IA coloque mais de um domínio separado por vírgula/ponto-e-vírgula/espaço
+    const tokens = rawLine
+      .replace(/^\s*(?:[-*•]+|\d+[.)])\s*/, '')
+      .split(/[\s,;]+/);
+
+    for (const token of tokens) {
+      let candidate = token
+        .trim()
+        .toLowerCase()
+        .replace(/^[("'\[<]+/, '')
+        .replace(/[)"'\]>.,;:!?]+$/, '');
+
+      if (!candidate) continue;
+
+      // Remove protocolos (http://, https://, hxxp://, etc.) em vez de descartar a linha
+      candidate = candidate.replace(/^h[tx]{2}ps?:\/\//i, '');
+      // Remove credenciais/caminho/query/fragmento/porta
+      candidate = candidate.split(/[/?#]/)[0];
+      if (candidate.includes('@')) continue; // ignora e-mails
+      candidate = candidate.replace(/:\d+$/, '');
+      candidate = candidate.replace(/^\.+|\.+$/g, '');
+
+      if (candidate.includes('.') && candidate.length > 3) {
+        results.push(candidate);
+      }
+    }
+  }
+
+  return Array.from(new Set(results));
+}
+
 /**
  * Serviço de Extração de Domínios via IA (Google Gemini)
+ * @param {string} text Texto extraído do documento
+ * @param {object} [options]
+ * @param {Buffer} [options.pdfBuffer] Buffer do PDF para fallback multimodal quando o PDF é escaneado
+ * @returns {Promise<{ domains: string[], model: string }>}
  */
-async function extractDomainsWithAI(text) {
-  const apiKey = process.env.GEMINI_API_KEY;
+async function extractDomainsWithAI(text, options = {}) {
+  const apiKey = (process.env.GEMINI_API_KEY || '').trim();
   if (!apiKey) {
-    throw new Error('Chave de API do Gemini não configurada no arquivo .env');
+    throw new Error('Chave de API do Gemini não configurada no arquivo .env.');
   }
 
   console.log('Iniciando extração com IA (Gemini)...');
 
   const genAI = new GoogleGenerativeAI(apiKey);
-  
   const safetySettings = [
     { category: 'HARM_CATEGORY_HARASSMENT', threshold: 'BLOCK_NONE' },
     { category: 'HARM_CATEGORY_HATE_SPEECH', threshold: 'BLOCK_NONE' },
     { category: 'HARM_CATEGORY_SEXUALLY_EXPLICIT', threshold: 'BLOCK_NONE' },
     { category: 'HARM_CATEGORY_DANGEROUS_CONTENT', threshold: 'BLOCK_NONE' },
   ];
-  
-  // Lista de modelos ordenada por prioridade (incluindo versões mais recentes e aliases)
-  const modelNames = ['gemini-flash-latest', 'gemini-2.0-flash', 'gemini-1.5-flash', 'gemini-1.5-flash-8b', 'gemini-1.5-pro', 'gemini-pro'];
-  let model;
-  let lastError;
+
+  const trimmedText = (text || '').trim();
+  const useMultimodalPdf =
+    trimmedText.length < 20 &&
+    Buffer.isBuffer(options.pdfBuffer) &&
+    options.pdfBuffer.length > 0 &&
+    options.pdfBuffer.length <= 15 * 1024 * 1024;
+
+  if (!useMultimodalPdf && trimmedText.length === 0) {
+    return { domains: [], model: 'none' };
+  }
+
+  // Monta lista ordenada de modelos: GEMINI_MODEL (.env) -> descobertos via ListModels -> fallback estático
+  const envModel = (process.env.GEMINI_MODEL || '').trim();
+  const discovered = await discoverAvailableModels(apiKey);
+  const modelNames = Array.from(
+    new Set([
+      ...(envModel ? [envModel] : []),
+      ...discovered.slice(0, 6),
+      ...DEFAULT_MODEL_CANDIDATES,
+    ])
+  );
+
+  // Limite de segurança extrema (1MB de texto)
+  const truncatedText =
+    trimmedText.length > 1000000
+      ? trimmedText.substring(0, 1000000) + '\n... [TRUNCADO POR SEGURANÇA] ...'
+      : trimmedText;
+
+  const baseInstructions = `
+Você é um assistente especializado em segurança cibernética e análise de documentos jurídicos/ofícios de bloqueio e desbloqueio DNS.
+
+Sua tarefa:
+1. Identificar todos os domínios de internet destinados ao BLOQUEIO ou DESBLOQUEIO mencionados no documento.
+2. Ignorar domínios institucionais, de sistemas judiciais ou de e-mails de autoridades (ex: google.com, pje.jus.br, anatel.gov.br, policiacivil.pe.gov.br, gov.br, jus.br, adobe.com, etc.).
+3. Corrigir quebras de linha acidentais no meio de um domínio (ex: "site.\\ncom" -> "site.com").
+4. Remover protocolos (http://, https://), caminhos (/pagina) e portas (:8080), retornando apenas o domínio/host limpo (ex: exemplo.com).
+5. Ignorar textos explicativos, datas, nomes de empresas, e-mails ou termos jurídicos que não sejam domínios alvo.
+6. Retornar APENAS a lista de domínios, um por linha, sem numeração, sem marcadores, sem blocos de código e sem explicações.
+Seja conciso e rápido.
+`.trim();
+
+  const requestContent = useMultimodalPdf
+    ? [
+        baseInstructions,
+        {
+          inlineData: {
+            mimeType: 'application/pdf',
+            data: options.pdfBuffer.toString('base64'),
+          },
+        },
+      ]
+    : `${baseInstructions}\n\nCONTEÚDO DO DOCUMENTO:\n---\n${truncatedText}\n---`;
+
+  let lastClassifiedError = null;
 
   for (const name of modelNames) {
-    try {
-      console.log(`Tentando modelo: ${name}...`);
-      model = genAI.getGenerativeModel({ model: name, safetySettings });
-      // Teste mínimo
-      const testResult = await model.generateContent('hi');
-      if (testResult) {
-        console.log(`Sucesso! Utilizando modelo: ${name}`);
+    const model = genAI.getGenerativeModel({ model: name, safetySettings });
+    const maxAttempts = 2;
+
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      try {
+        console.log(
+          `Chamando modelo Gemini: ${name} (tentativa ${attempt}/${maxAttempts}, modo: ${useMultimodalPdf ? 'PDF multimodal' : `${truncatedText.length} chars`})...`
+        );
+        const startTime = Date.now();
+        const result = await model.generateContent(requestContent);
+        const duration = ((Date.now() - startTime) / 1000).toFixed(1);
+        const response = await result.response;
+        const rawText = response.text().trim();
+        const domains = parseDomainsFromAIResponse(rawText);
+
+        console.log(
+          `Resposta IA recebida do modelo ${name} em ${duration}s (${domains.length} domínios brutos).`
+        );
+        return { domains, model: name };
+      } catch (err) {
+        const info = classifyGeminiError(err);
+        lastClassifiedError = info;
+        console.warn(`Modelo ${name} falhou (tentativa ${attempt}): ${info.rawMessage}`);
+
+        if (info.fatal) {
+          throw new Error(info.userMessage);
+        }
+
+        if (info.retryable && attempt < maxAttempts) {
+          const delayMs = 1500 * attempt;
+          console.log(`Erro temporário em ${name}, aguardando ${delayMs}ms antes de tentar novamente...`);
+          await sleep(delayMs);
+          continue;
+        }
+
+        // Vai para o próximo modelo da lista
         break;
       }
-    } catch (err) {
-      console.warn(`Modelo ${name} falhou: ${err.message}`);
-      lastError = err;
-      model = null;
     }
   }
 
-  if (!model) {
-    console.error('ERRO CRÍTICO: Nenhum modelo respondeu com esta chave.');
-    throw new Error('A API do Google retornou erro 404. Verifique se a API "Generative Language" está ativada no seu console do Google Cloud para este projeto.');
-  }
-
-  // Limite removido conforme solicitado (mantendo 1MB apenas como segurança extrema)
-  const truncatedText = text.length > 1000000 ? text.substring(0, 1000000) + '\n... [TRUNCADO POR SEGURANÇA] ...' : text;
-
-  const prompt = `
-    Você é um assistente especializado em segurança cibernética e análise de documentos jurídicos.
-    Abaixo está o conteúdo extraído de um documento oficial (PDF ou Planilha).
-    
-    Sua tarefa:
-    1. Identificar todos os domínios de internet (URLs/Links) destinados ao BLOQUEIO.
-    2. Ignorar domínios institucionais (ex: google.com, pje.jus.br, policiacivil.pe.gov.br, etc).
-    3. Corrigir quebras de linha acidentais (ex: se encontrar "site.\ncom", entenda como "site.com").
-    4. Ignorar textos explicativos, datas, nomes de empresas ou termos jurídicos que não sejam domínios.
-    5. Retornar APENAS a lista de domínios, um por linha, sem numeração, sem marcadores e sem explicações.
-    Seja conciso e rápido.
-
-    TEXTO DO PDF:
-    ---
-    ${truncatedText}
-    ---
-  `;
-
-  console.log(`Iniciando extração IA (${truncatedText.length} caracteres)...`);
-  const startTime = Date.now();
-  try {
-    const result = await model.generateContent(prompt);
-    const duration = ((Date.now() - startTime) / 1000).toFixed(1);
-    console.log(`Resposta IA recebida em ${duration}s.`);
-    const response = await result.response;
-    const cleanText = response.text().trim();
-    
-    // Converte a resposta em um array de domínios
-    return cleanText.split('\n')
-      .map(d => d.trim().toLowerCase())
-      .filter(d => d.includes('.') && d.length > 3) // Filtro básico de segurança
-      .filter(d => !d.startsWith('http')); // Remove protocolos se a IA os incluir
-  } catch (error) {
-    console.error('Erro na chamada ao Gemini:', error);
-    throw new Error('Falha ao processar o texto com Inteligência Artificial.');
-  }
+  console.error('ERRO CRÍTICO: Nenhum modelo Gemini respondeu com sucesso.');
+  throw new Error(
+    lastClassifiedError?.userMessage ||
+      'Nenhum modelo do Gemini respondeu com sucesso. Verifique os logs do servidor.'
+  );
 }
 
-module.exports = { extractDomainsWithAI };
+module.exports = {
+  extractDomainsWithAI,
+  discoverAvailableModels,
+  parseDomainsFromAIResponse,
+};

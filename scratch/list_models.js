@@ -1,33 +1,28 @@
 require('dotenv').config();
-const { GoogleGenerativeAI } = require('@google/generative-ai');
+const { discoverAvailableModels } = require('../src/services/aiExtractor');
 
 async function listModels() {
-  const apiKey = process.env.GEMINI_API_KEY;
+  const apiKey = (process.env.GEMINI_API_KEY || '').trim();
   if (!apiKey) {
     console.error('ERRO: GEMINI_API_KEY não encontrada no .env');
-    return;
+    process.exit(1);
   }
 
-  const genAI = new GoogleGenerativeAI(apiKey);
-  try {
-    // Nota: O SDK atual não tem uma função direta listModels no objeto genAI, 
-    // mas o erro 404 sugere que o modelo não existe para a versão v1beta.
-    // Vamos tentar o modelo 'gemini-1.5-flash' explicitamente ou 'gemini-pro'.
-    
-    console.log('Testando conexão com gemini-1.5-flash...');
-    const model = genAI.getGenerativeModel({ model: 'gemini-1.5-flash' });
-    const result = await model.generateContent('Olá');
-    console.log('Sucesso com gemini-1.5-flash!');
-  } catch (err) {
-    console.error('Falha com gemini-1.5-flash. Tentando gemini-pro...');
-    try {
-      const model = genAI.getGenerativeModel({ model: 'gemini-pro' });
-      const result = await model.generateContent('Olá');
-      console.log('Sucesso com gemini-pro!');
-    } catch (err2) {
-      console.error('Falha total:', err2.message);
-    }
+  const res = await fetch(
+    `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(apiKey)}`
+  );
+  if (!res.ok) {
+    const body = await res.text();
+    console.error(`Falha ao consultar ListModels (${res.status}):`, body);
+    process.exit(1);
   }
+
+  const models = await discoverAvailableModels(apiKey);
+  console.log('Modelos compatíveis com generateContent (em ordem de prioridade):');
+  models.forEach((m, i) => console.log(`${i + 1}. ${m}`));
 }
 
-listModels();
+listModels().catch((err) => {
+  console.error('Erro inesperado:', err.message);
+  process.exit(1);
+});

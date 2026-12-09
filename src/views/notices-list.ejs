@@ -834,9 +834,10 @@
         </div>
         
         <h3 style="margin:0 0 12px; font-size:1.3rem;">Extração Concluída</h3>
-        <p style="margin:0 0 16px; color:var(--muted); font-size:0.9rem;">
-          Selecione os domínios encontrados no PDF que deseja adicionar à lista:
+        <p style="margin:0 0 12px; color:var(--muted); font-size:0.9rem;">
+          Selecione os domínios encontrados no anexo que deseja adicionar à lista:
         </p>
+        <div id="pdf-extraction-status" style="display:none; margin:0 0 12px; padding:10px 12px; border-radius:8px; font-size:0.82rem; line-height:1.4;"></div>
         
         <div class="pdf-review-list" id="pdf-domains-container"></div>
 
@@ -1378,6 +1379,7 @@
             const modalPdfReview = document.getElementById('modal-pdf-review');
             const pdfLoadingOverlay = document.getElementById('pdf-loading-overlay');
             const pdfDomainsContainer = document.getElementById('pdf-domains-container');
+            const pdfExtractionStatus = document.getElementById('pdf-extraction-status');
             const pdfCountInfo = document.getElementById('pdf-count-info');
             const pdfSelectAll = document.getElementById('pdf-select-all');
             const btnTransferPdf = document.getElementById('btn-transfer-pdf');
@@ -1448,7 +1450,7 @@
                           <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="${iconColor}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${icon}</svg>
                           <span style="font-size: 0.9rem; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">${f.original_file_name}</span>
                         </div>
-                        <button type="button" onclick="extractFromAttachment(${f.id})" class="btn-primary" style="padding: 4px 10px; font-size: 0.75rem; background: var(--brand);">Extrair</button>
+                        <button type="button" onclick="extractFromAttachment(${f.id}, this)" class="btn-primary" style="padding: 4px 10px; font-size: 0.75rem; background: var(--brand);">Extrair</button>
                       </div>
                     `;
                   }).join('');
@@ -1458,15 +1460,21 @@
               }
             }
 
-            async function extractFromAttachment(fileId) {
-              const btn = event.target;
-              const originalText = btn.textContent;
-              btn.disabled = true;
-              btn.textContent = 'Extraindo...';
+            async function extractFromAttachment(fileId, triggerBtn) {
+              const btn = triggerBtn || (typeof event !== 'undefined' ? event.target : null);
+              const originalText = btn ? btn.textContent : 'Extrair';
+              if (btn) {
+                btn.disabled = true;
+                btn.textContent = 'Extraindo...';
+              }
 
               modalPdfReview.style.display = 'flex';
               pdfLoadingOverlay.style.display = 'flex';
               pdfDomainsContainer.innerHTML = '';
+              if (pdfExtractionStatus) {
+                pdfExtractionStatus.style.display = 'none';
+                pdfExtractionStatus.textContent = '';
+              }
               btnTransferPdf.disabled = true;
 
               try {
@@ -1483,6 +1491,22 @@
                 }
 
                 if (data.success) {
+                  if (pdfExtractionStatus) {
+                    if (data.aiWarning) {
+                      pdfExtractionStatus.style.display = 'block';
+                      pdfExtractionStatus.style.background = '#fef3c7';
+                      pdfExtractionStatus.style.color = '#92400e';
+                      pdfExtractionStatus.style.border = '1px solid #f59e0b';
+                      pdfExtractionStatus.textContent = `IA indisponível (usando extração por Regex): ${data.aiWarning}`;
+                    } else if (data.extractionMethod === 'ai') {
+                      pdfExtractionStatus.style.display = 'block';
+                      pdfExtractionStatus.style.background = '#ecfdf5';
+                      pdfExtractionStatus.style.color = '#065f46';
+                      pdfExtractionStatus.style.border = '1px solid #a7f3d0';
+                      pdfExtractionStatus.textContent = `Extração realizada via IA (${data.aiModel || 'Gemini'}).`;
+                    }
+                  }
+
                   if (data.domains.length === 0) {
                     pdfDomainsContainer.innerHTML = '<div style="padding: 20px; text-align: center; color: var(--muted);">Nenhum domínio encontrado neste anexo.</div>';
                   } else {
