@@ -7,6 +7,7 @@ const pgSession = require('connect-pg-simple')(session);
 const pool = require('./config/db');
 const authRoutes = require('./routes/authRoutes');
 const domainRoutes = require('./routes/domainRoutes');
+const { startNoticeScheduler } = require('./services/noticeScheduler');
 
 const app = express();
 
@@ -53,4 +54,5 @@ const port = Number(process.env.PORT || 3000);
 
 app.listen(port, () => {
   console.log(`DNSBlock rodando em http://localhost:${port}`);
+  startNoticeScheduler(pool);
 });

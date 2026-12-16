@@ -26,20 +26,24 @@ function normalizeDetails(details) {
 }
 
 async function logAudit(pool, {
-  req,
+  req = null,
   action,
   userId = null,
   usernameSnapshot = null,
   details = null,
 }) {
-  if (!pool || !req || !action) {
+  if (!pool || !action) {
     return;
   }
 
-  const sessionUser = req.session && req.session.user ? req.session.user : null;
+  const sessionUser = req && req.session && req.session.user ? req.session.user : null;
   const resolvedUserId = userId || (sessionUser ? sessionUser.id : null);
   const resolvedUsername = usernameSnapshot
-    || (sessionUser ? (sessionUser.username || sessionUser.fullName || null) : null);
+    || (sessionUser ? (sessionUser.username || sessionUser.fullName || null) : 'Sistema');
+  const resolvedIp = req ? getClientIp(req) : null;
+  const resolvedUserAgent = req && typeof req.get === 'function'
+    ? (req.get('user-agent') || null)
+    : 'DNSBlock Scheduler';
 
   try {
     await pool.query(
@@ -49,8 +53,8 @@ async function logAudit(pool, {
         resolvedUserId,
         resolvedUsername,
         action,
-        getClientIp(req),
-        req.get('user-agent') || null,
+        resolvedIp,
+        resolvedUserAgent,
         normalizeDetails(details),
       ]
     );

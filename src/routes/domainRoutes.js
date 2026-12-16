@@ -12,6 +12,14 @@ const { createNslookupJob, getJob, getPublicJobData } = require('../services/rep
 const { logAudit } = require('../services/auditLogger');
 const { PDFParse } = require('pdf-parse');
 const { extractDomainsWithAI } = require('../services/aiExtractor');
+const {
+  createNextBlocklistVersion,
+  getOrCreateCurrentBlocklistVersion: getCurrentBlocklistVersionFromPool,
+} = require('../services/blocklistVersion');
+const {
+  parseScheduleDateTime,
+  processScheduledNotices,
+} = require('../services/noticeScheduler');
 
 const router = express.Router();
 
@@ -52,7 +60,10 @@ router.post('/notices/add-domains', ensurePermission('notices.add_domains'), asy
   try {
     await client.query('BEGIN');
     
-    const noticeCheck = await client.query("SELECT status, notice_type FROM notices WHERE id = $1", [noticeId]);
+    const noticeCheck = await client.query(
+      "SELECT status, notice_type, block_start_date, block_end_date, auto_blocked_at, auto_unblocked_at FROM notices WHERE id = $1",
+      [noticeId]
+    );
     if (noticeCheck.rows.length === 0) {
       await client.query('ROLLBACK');
       return res.status(404).json({ error: 'Ofício não encontrado.' });
@@ -63,6 +74,19 @@ router.post('/notices/add-domains', ensurePermission('notices.add_domains'), asy
       await client.query('ROLLBACK');
       return res.status(403).json({ error: 'Não é permitido adicionar domínios a um ofício já respondido.' });
     }
+
+    const now = new Date();
+    const startAt = notice.block_start_date ? new Date(notice.block_start_date) : null;
+    const endAt = notice.block_end_date ? new Date(notice.block_end_date) : null;
+    const isUnblockNotice = notice.notice_type === 'unblock';
+    const scheduledUnblockAt = isUnblockNotice ? (endAt || startAt) : endAt;
+    const isFutureUnblock = isUnblockNotice && Boolean(scheduledUnblockAt && scheduledUnblockAt > now);
+    const isFutureBlock = !isUnblockNotice && Boolean(startAt && startAt > now);
+    const isAlreadyExpired = !isUnblockNotice && Boolean(endAt && endAt <= now);
+    const isScheduled = isFutureBlock || isFutureUnblock;
+    const scheduledFor = isFutureBlock
+      ? notice.block_start_date
+      : (isFutureUnblock ? (notice.block_end_date || notice.block_start_date) : null);
 
     const lines = domainsRaw.split(/\r?\n/).map(d => d.trim()).filter(Boolean);
     if (lines.length === 0) {
@@ -88,30 +112,49 @@ router.post('/notices/add-domains', ensurePermission('notices.add_domains'), asy
 
       const domain = normalizeDomain(line);
       
-      if (notice.notice_type === 'unblock') {
-        // No caso de desbloqueio:
-        // 1. Se não existe, insere como inativo vinculado a este ofício
-        // 2. Se existe e está ativo, desativa e vincula a este ofício
-        // 3. Se existe e já está inativo, apenas vincula a este ofício (para histórico)
-        const unblockResult = await client.query(
+      if (isUnblockNotice) {
+        if (isFutureUnblock) {
+          // Desbloqueio agendado: vincula ao ofício mantendo o estado atual até o horário agendado
+          await client.query(
+            `INSERT INTO domains (domain_name, status, blocked_at, notice_id, is_active, created_by)
+             VALUES ($1, 'blocked', now(), $2, false, $3)
+             ON CONFLICT (domain_name) DO UPDATE
+             SET notice_id = $2, updated_at = now()`,
+            [domain, noticeId, userId]
+          );
+          validCount++;
+        } else {
+          // Desbloqueio imediato
+          await client.query(
+            `INSERT INTO domains (domain_name, status, blocked_at, notice_id, is_active, created_by)
+             VALUES ($1, 'blocked', now(), $2, false, $3)
+             ON CONFLICT (domain_name) DO UPDATE 
+             SET is_active = false, notice_id = $2, updated_at = now()
+             RETURNING id, is_active`,
+            [domain, noticeId, userId]
+          );
+          validCount++;
+          changedAny = true;
+        }
+      } else if (isFutureBlock || isAlreadyExpired) {
+        // Bloqueio agendado para o futuro ou período já encerrado: cadastra inativo sem alterar domínios já bloqueados por outro ofício
+        const insertResult = await client.query(
           `INSERT INTO domains (domain_name, status, blocked_at, notice_id, is_active, created_by)
            VALUES ($1, 'blocked', now(), $2, false, $3)
-           ON CONFLICT (domain_name) DO UPDATE 
-           SET is_active = false, notice_id = $2, updated_at = now()
-           RETURNING id, is_active`,
+           ON CONFLICT (domain_name) DO UPDATE
+           SET notice_id = $2, updated_at = now()
+           WHERE domains.is_active = false
+           RETURNING id`,
           [domain, noticeId, userId]
         );
-        
-        // Consideramos que "mudou algo" se o domínio estava ativo antes do update
-        // Como o INSERT/UPDATE retornam o novo estado (sempre false aqui), precisamos de uma forma de saber o estado anterior
-        // Simplificando: vamos sempre marcar como alterado se o comando afetou algo e validCount cresce
-        validCount++;
-        changedAny = true; 
+
+        if (insertResult.rowCount > 0) {
+          validCount++;
+        } else {
+          registeredCount++;
+        }
       } else {
-        // No caso de bloqueio:
-        // 1. Se não existe, insere como ativo
-        // 2. Se existe e está inativo, reativa e vincula a este ofício
-        // 3. Se existe e já está ativo, apenas conta como registrado
+        // Bloqueio imediato
         const insertResult = await client.query(
           `INSERT INTO domains (domain_name, status, blocked_at, notice_id, is_active, created_by)
            VALUES ($1, 'blocked', now(), $2, true, $3)
@@ -132,28 +175,54 @@ router.post('/notices/add-domains', ensurePermission('notices.add_domains'), asy
     }
 
     if (validCount > 0) {
-      const newStatus = notice.notice_type === 'unblock' ? 'unblocked' : 'blocked';
-      await client.query(
-        "UPDATE notices SET status = $1 WHERE id = $2 AND status = 'registered'",
-        [newStatus, noticeId]
-      );
+      if (isScheduled) {
+        await client.query(
+          "UPDATE notices SET status = 'scheduled' WHERE id = $1 AND status IN ('registered', 'scheduled')",
+          [noticeId]
+        );
+      } else if (isAlreadyExpired) {
+        await client.query(
+          "UPDATE notices SET status = 'unblocked', auto_unblocked_at = COALESCE(auto_unblocked_at, NOW()) WHERE id = $1 AND status IN ('registered', 'scheduled')",
+          [noticeId]
+        );
+      } else if (isUnblockNotice) {
+        await client.query(
+          `UPDATE notices
+           SET status = 'unblocked',
+               auto_unblocked_at = CASE WHEN COALESCE(block_end_date, block_start_date) IS NOT NULL THEN COALESCE(auto_unblocked_at, NOW()) ELSE auto_unblocked_at END
+           WHERE id = $1 AND status IN ('registered', 'scheduled')`,
+          [noticeId]
+        );
+      } else {
+        await client.query(
+          `UPDATE notices
+           SET status = 'blocked',
+               auto_blocked_at = CASE WHEN block_start_date IS NOT NULL THEN COALESCE(auto_blocked_at, NOW()) ELSE auto_blocked_at END
+           WHERE id = $1 AND status IN ('registered', 'scheduled')`,
+          [noticeId]
+        );
+      }
     }
 
     if (changedAny) {
-      await createNextBlocklistVersion(client, userId, notice.notice_type === 'unblock' ? 'unblock-by-notice' : 'block-by-notice');
+      await createNextBlocklistVersion(client, userId, isUnblockNotice ? 'unblock-by-notice' : 'block-by-notice');
     }
 
     await client.query('COMMIT');
 
     await logAudit(pool, {
       req,
-      action: notice.notice_type === 'unblock' ? 'notices.unblock_domains' : 'notices.add_domains',
+      action: isScheduled
+        ? 'notices.schedule_domains'
+        : (isUnblockNotice ? 'notices.unblock_domains' : 'notices.add_domains'),
       details: {
         noticeId,
         validCount,
         invalidCount,
         registeredCount,
-        noticeType: notice.notice_type
+        noticeType: notice.notice_type,
+        scheduled: isScheduled,
+        scheduledFor,
       },
     });
 
@@ -162,7 +231,10 @@ router.post('/notices/add-domains', ensurePermission('notices.add_domains'), asy
       validCount,
       invalidCount,
       registeredCount,
-      noticeType: notice.notice_type
+      noticeType: notice.notice_type,
+      scheduled: isScheduled,
+      scheduledFor,
+      expired: isAlreadyExpired,
     });
   } catch (error) {
     await client.query('ROLLBACK');
@@ -187,7 +259,10 @@ router.post('/notices/add-ips', ensurePermission('notices.add_domains'), async (
   try {
     await client.query('BEGIN');
     
-    const noticeCheck = await client.query("SELECT status, notice_type FROM notices WHERE id = $1", [noticeId]);
+    const noticeCheck = await client.query(
+      "SELECT status, notice_type, block_start_date, block_end_date, auto_blocked_at, auto_unblocked_at FROM notices WHERE id = $1",
+      [noticeId]
+    );
     if (noticeCheck.rows.length === 0) {
       await client.query('ROLLBACK');
       return res.status(404).json({ error: 'Ofício não encontrado.' });
@@ -198,6 +273,19 @@ router.post('/notices/add-ips', ensurePermission('notices.add_domains'), async (
       await client.query('ROLLBACK');
       return res.status(403).json({ error: 'Não é permitido adicionar IPs a um ofício já respondido.' });
     }
+
+    const now = new Date();
+    const startAt = notice.block_start_date ? new Date(notice.block_start_date) : null;
+    const endAt = notice.block_end_date ? new Date(notice.block_end_date) : null;
+    const isUnblockNotice = notice.notice_type === 'unblock';
+    const scheduledUnblockAt = isUnblockNotice ? (endAt || startAt) : endAt;
+    const isFutureUnblock = isUnblockNotice && Boolean(scheduledUnblockAt && scheduledUnblockAt > now);
+    const isFutureBlock = !isUnblockNotice && Boolean(startAt && startAt > now);
+    const isAlreadyExpired = !isUnblockNotice && Boolean(endAt && endAt <= now);
+    const isScheduled = isFutureBlock || isFutureUnblock;
+    const scheduledFor = isFutureBlock
+      ? notice.block_start_date
+      : (isFutureUnblock ? (notice.block_end_date || notice.block_start_date) : null);
 
     const lines = ipsRaw.split(/\r?\n/).map(d => d.trim()).filter(Boolean);
     if (lines.length === 0) {
@@ -223,15 +311,41 @@ router.post('/notices/add-ips', ensurePermission('notices.add_domains'), async (
       const ip = line;
       const ipType = isValidIPv4(ip) ? 'v4' : 'v6';
       
-      if (notice.notice_type === 'unblock') {
-        await client.query(
+      if (isUnblockNotice) {
+        if (isFutureUnblock) {
+          await client.query(
+            `INSERT INTO ips (ip_address, ip_type, status, notice_id, is_active, created_by)
+             VALUES ($1, $2, 'blocked', $3, false, $4)
+             ON CONFLICT (ip_address) DO UPDATE
+             SET notice_id = $3, updated_at = now()`,
+            [ip, ipType, noticeId, userId]
+          );
+          validCount++;
+        } else {
+          await client.query(
+            `INSERT INTO ips (ip_address, ip_type, status, notice_id, is_active, created_by)
+             VALUES ($1, $2, 'blocked', $3, false, $4)
+             ON CONFLICT (ip_address) DO UPDATE 
+             SET is_active = false, notice_id = $3, updated_at = now()`,
+            [ip, ipType, noticeId, userId]
+          );
+          validCount++;
+        }
+      } else if (isFutureBlock || isAlreadyExpired) {
+        const insertResult = await client.query(
           `INSERT INTO ips (ip_address, ip_type, status, notice_id, is_active, created_by)
            VALUES ($1, $2, 'blocked', $3, false, $4)
-           ON CONFLICT (ip_address) DO UPDATE 
-           SET is_active = false, notice_id = $3, updated_at = now()`,
+           ON CONFLICT (ip_address) DO UPDATE
+           SET notice_id = $3, updated_at = now()
+           WHERE ips.is_active = false
+           RETURNING id`,
           [ip, ipType, noticeId, userId]
         );
-        validCount++;
+        if (insertResult.rowCount > 0) {
+          validCount++;
+        } else {
+          registeredCount++;
+        }
       } else {
         const insertResult = await client.query(
           `INSERT INTO ips (ip_address, ip_type, status, notice_id, is_active, created_by)
@@ -252,24 +366,50 @@ router.post('/notices/add-ips', ensurePermission('notices.add_domains'), async (
     }
 
     if (validCount > 0) {
-      const newStatus = notice.notice_type === 'unblock' ? 'unblocked' : 'blocked';
-      await client.query(
-        "UPDATE notices SET status = $1 WHERE id = $2 AND status = 'registered'",
-        [newStatus, noticeId]
-      );
+      if (isScheduled) {
+        await client.query(
+          "UPDATE notices SET status = 'scheduled' WHERE id = $1 AND status IN ('registered', 'scheduled')",
+          [noticeId]
+        );
+      } else if (isAlreadyExpired) {
+        await client.query(
+          "UPDATE notices SET status = 'unblocked', auto_unblocked_at = COALESCE(auto_unblocked_at, NOW()) WHERE id = $1 AND status IN ('registered', 'scheduled')",
+          [noticeId]
+        );
+      } else if (isUnblockNotice) {
+        await client.query(
+          `UPDATE notices
+           SET status = 'unblocked',
+               auto_unblocked_at = CASE WHEN COALESCE(block_end_date, block_start_date) IS NOT NULL THEN COALESCE(auto_unblocked_at, NOW()) ELSE auto_unblocked_at END
+           WHERE id = $1 AND status IN ('registered', 'scheduled')`,
+          [noticeId]
+        );
+      } else {
+        await client.query(
+          `UPDATE notices
+           SET status = 'blocked',
+               auto_blocked_at = CASE WHEN block_start_date IS NOT NULL THEN COALESCE(auto_blocked_at, NOW()) ELSE auto_blocked_at END
+           WHERE id = $1 AND status IN ('registered', 'scheduled')`,
+          [noticeId]
+        );
+      }
     }
 
     await client.query('COMMIT');
     
     await logAudit(pool, {
       req,
-      action: notice.notice_type === 'unblock' ? 'notices.unblock_ips' : 'notices.add_ips',
+      action: isScheduled
+        ? 'notices.schedule_ips'
+        : (isUnblockNotice ? 'notices.unblock_ips' : 'notices.add_ips'),
       details: {
         noticeId,
         validCount,
         invalidCount,
         registeredCount,
-        noticeType: notice.notice_type
+        noticeType: notice.notice_type,
+        scheduled: isScheduled,
+        scheduledFor,
       },
     });
 
@@ -278,7 +418,10 @@ router.post('/notices/add-ips', ensurePermission('notices.add_domains'), async (
       validCount,
       invalidCount,
       registeredCount,
-      noticeType: notice.notice_type
+      noticeType: notice.notice_type,
+      scheduled: isScheduled,
+      scheduledFor,
+      expired: isAlreadyExpired,
     });
   } catch (error) {
     await client.query('ROLLBACK');
@@ -433,71 +576,8 @@ async function ensureDnsApiToken(req, res, next) {
   }
 }
 
-function getVersionDatePrefix(date = new Date()) {
-  const year = date.getFullYear();
-  const month = String(date.getMonth() + 1).padStart(2, '0');
-  const day = String(date.getDate()).padStart(2, '0');
-  return `${year}${month}${day}`;
-}
-
-async function createNextBlocklistVersion(client, changedBy = null, reason = null) {
-  const prefix = getVersionDatePrefix();
-
-  const lastVersionResult = await client.query(
-    `SELECT version
-     FROM blocklist_versions
-     ORDER BY id DESC
-     LIMIT 1`
-  );
-
-  let increment = 0;
-
-  if (lastVersionResult.rows.length > 0) {
-    const lastVersion = String(lastVersionResult.rows[0].version || '');
-    if (lastVersion.startsWith(prefix)) {
-      const suffix = Number.parseInt(lastVersion.slice(8), 10);
-      increment = Number.isNaN(suffix) ? 0 : suffix + 1;
-    }
-  }
-
-  const nextVersion = `${prefix}${String(increment).padStart(2, '0')}`;
-
-  await client.query(
-    `INSERT INTO blocklist_versions (version, changed_by, reason)
-     VALUES ($1, $2, $3)`,
-    [nextVersion, changedBy, reason]
-  );
-
-  return nextVersion;
-}
-
 async function getOrCreateCurrentBlocklistVersion() {
-  const client = await pool.connect();
-
-  try {
-    await client.query('BEGIN');
-
-    const existingVersion = await client.query(
-      `SELECT version
-       FROM blocklist_versions
-       ORDER BY id DESC
-       LIMIT 1`
-    );
-
-    if (existingVersion.rows.length > 0) {
-      await client.query('COMMIT');
-      return existingVersion.rows[0].version;
-    }
-
-    const createdVersion = await createNextBlocklistVersion(client, null, 'initial');
-    await client.query('COMMIT');
-    return createdVersion;
-  } catch (error) {
-    await client.query('ROLLBACK');
-    throw error;
-  } finally {
-    client.release();
-  }
+  return getCurrentBlocklistVersionFromPool(pool);
 }
 
 function consumeFlash(req) {
@@ -692,6 +772,7 @@ router.get('/api/notices/:id/history', ensurePermission('notices'), async (req, 
     const noticeResult = await pool.query(
       `SELECT n.id, n.notice_code, n.original_file_name, n.process_number, n.requesting_organ,
               n.status, n.notice_type, n.created_at, n.informed_at,
+              n.block_start_date, n.block_end_date, n.auto_blocked_at, n.auto_unblocked_at,
               u_created.username AS created_by_username,
               u_informed.username AS informed_by_username,
               COALESCE((SELECT COUNT(*) FROM domains d WHERE d.notice_id = n.id), 0) AS total_domains,
@@ -775,6 +856,14 @@ router.get('/api/notices/:id/history', ensurePermission('notices'), async (req, 
           title = 'Domínios bloqueados';
           description = buildTargetSummary(details, 'domínio(s)', 'bloqueado(s)');
           break;
+        case 'notices.schedule_domains':
+          stage = 'scheduled';
+          title = 'Domínios agendados';
+          description = buildTargetSummary(details, 'domínio(s)', 'agendado(s)');
+          if (details.scheduledFor) {
+            meta.scheduledFor = details.scheduledFor;
+          }
+          break;
         case 'notices.unblock_domains':
           stage = 'unblocked';
           title = 'Domínios desbloqueados';
@@ -785,11 +874,47 @@ router.get('/api/notices/:id/history', ensurePermission('notices'), async (req, 
           title = 'IPs bloqueados';
           description = buildTargetSummary(details, 'IP(s)', 'bloqueado(s)');
           break;
+        case 'notices.schedule_ips':
+          stage = 'scheduled';
+          title = 'IPs agendados';
+          description = buildTargetSummary(details, 'IP(s)', 'agendado(s)');
+          if (details.scheduledFor) {
+            meta.scheduledFor = details.scheduledFor;
+          }
+          break;
         case 'notices.unblock_ips':
           stage = 'unblocked';
           title = 'IPs desbloqueados';
           description = buildTargetSummary(details, 'IP(s)', 'desbloqueado(s)');
           break;
+        case 'notices.auto_block': {
+          stage = 'blocked';
+          title = 'Bloqueio automático executado';
+          const parts = [];
+          if (Number(details.domainsActivated || 0) > 0) parts.push(`${Number(details.domainsActivated)} domínio(s)`);
+          if (Number(details.ipsActivated || 0) > 0) parts.push(`${Number(details.ipsActivated)} IP(s)`);
+          description = parts.length > 0
+            ? `Bloqueio ativado automaticamente no horário agendado: ${parts.join(' e ')}.`
+            : 'Bloqueio automático executado no horário agendado.';
+          if (details.scheduledAt) {
+            meta.scheduledFor = details.scheduledAt;
+          }
+          break;
+        }
+        case 'notices.auto_unblock': {
+          stage = 'unblocked';
+          title = 'Desbloqueio automático executado';
+          const parts = [];
+          if (Number(details.domainsDeactivated || 0) > 0) parts.push(`${Number(details.domainsDeactivated)} domínio(s)`);
+          if (Number(details.ipsDeactivated || 0) > 0) parts.push(`${Number(details.ipsDeactivated)} IP(s)`);
+          description = parts.length > 0
+            ? `Desbloqueio executado automaticamente no horário agendado: ${parts.join(' e ')}.`
+            : 'Desbloqueio automático executado no horário agendado.';
+          if (details.scheduledAt) {
+            meta.scheduledFor = details.scheduledAt;
+          }
+          break;
+        }
         case 'notices.inform':
           stage = 'informed';
           title = 'Ofício finalizado (Respondido)';
@@ -841,7 +966,16 @@ router.get('/api/notices/:id/history', ensurePermission('notices'), async (req, 
     }
 
     const hasTargetEvent = events.some((e) =>
-      ['notices.add_domains', 'notices.unblock_domains', 'notices.add_ips', 'notices.unblock_ips'].includes(e.action)
+      [
+        'notices.add_domains',
+        'notices.unblock_domains',
+        'notices.add_ips',
+        'notices.unblock_ips',
+        'notices.schedule_domains',
+        'notices.schedule_ips',
+        'notices.auto_block',
+        'notices.auto_unblock',
+      ].includes(e.action)
     );
     const totalDomains = Number(notice.total_domains || 0);
     const totalIps = Number(notice.total_ips || 0);
@@ -909,6 +1043,10 @@ router.get('/api/notices/:id/history', ensurePermission('notices'), async (req, 
         total_ips: totalIps,
         created_at: notice.created_at,
         informed_at: notice.informed_at,
+        block_start_date: notice.block_start_date,
+        block_end_date: notice.block_end_date,
+        auto_blocked_at: notice.auto_blocked_at,
+        auto_unblocked_at: notice.auto_unblocked_at,
       },
       events,
     });
@@ -1250,10 +1388,17 @@ router.post(
     const noticeName = fixEncoding(req.body.noticeName || '').trim();
     const processNumber = fixEncoding(req.body.processNumber || '').trim();
     const requestingOrgan = fixEncoding(req.body.requestingOrgan || '').trim();
-    const blockStartDate = req.body.blockStartDate ? req.body.blockStartDate : null;
-    const blockEndDate = req.body.blockEndDate ? req.body.blockEndDate : null;
+    const tzOffsetMinutes = req.body.tzOffsetMinutes;
+    const blockStartDate = parseScheduleDateTime(req.body.blockStartDate, tzOffsetMinutes);
+    const blockEndDate = parseScheduleDateTime(req.body.blockEndDate, tzOffsetMinutes);
     const noticeType = req.body.noticeType || 'block';
     const files = req.files;
+
+    if (blockStartDate && blockEndDate && new Date(blockEndDate) < new Date(blockStartDate)) {
+      removeUploadedFiles(files || []);
+      setFlash(req, 'error', 'A data/hora de término deve ser igual ou posterior à data/hora de início.');
+      return res.redirect('/notices');
+    }
 
     if (!noticeCode || !noticeName) {
       const invalidDomainsReview = await getInvalidDomainsReview(req.session.user.id).catch(() => ({ rows: [], total: 0, page: 1, pageSize: 5, search: '', totalPages: 1 }));
@@ -1296,6 +1441,8 @@ router.post(
           noticeName,
           processNumber,
           requestingOrgan,
+          blockStartDate,
+          blockEndDate,
           fileCount: files ? files.length : 0
         },
       });
@@ -1435,12 +1582,18 @@ router.post('/notices/:id/edit', ensurePermission('notices.create'), async (req,
   const noticeName = fixEncoding(req.body.noticeName || '').trim();
   const processNumber = fixEncoding(req.body.processNumber || '').trim();
   const requestingOrgan = fixEncoding(req.body.requestingOrgan || '').trim();
-  const blockStartDate = req.body.blockStartDate ? req.body.blockStartDate : null;
-  const blockEndDate = req.body.blockEndDate ? req.body.blockEndDate : null;
+  const tzOffsetMinutes = req.body.tzOffsetMinutes;
+  const blockStartDate = parseScheduleDateTime(req.body.blockStartDate, tzOffsetMinutes);
+  const blockEndDate = parseScheduleDateTime(req.body.blockEndDate, tzOffsetMinutes);
   const noticeType = req.body.noticeType || 'block';
 
   if (!noticeId || !noticeCode || !noticeName) {
     setFlash(req, 'error', 'Preencha o número e o nome do ofício.');
+    return res.redirect('/notices');
+  }
+
+  if (blockStartDate && blockEndDate && new Date(blockEndDate) < new Date(blockStartDate)) {
+    setFlash(req, 'error', 'A data/hora de término deve ser igual ou posterior à data/hora de início.');
     return res.redirect('/notices');
   }
 
@@ -1450,8 +1603,9 @@ router.post('/notices/:id/edit', ensurePermission('notices.create'), async (req,
       setFlash(req, 'error', 'Ofício não encontrado.');
       return res.redirect('/notices');
     }
-    if (checkNotice.rows[0].status && checkNotice.rows[0].status !== 'registered') {
-      setFlash(req, 'error', 'Apenas ofícios no status "Cadastrado" podem ser editados.');
+    const currentStatus = checkNotice.rows[0].status || 'registered';
+    if (!['registered', 'scheduled'].includes(currentStatus)) {
+      setFlash(req, 'error', 'Apenas ofícios no status "Cadastrado" ou "Agendado" podem ser editados.');
       return res.redirect('/notices');
     }
 
@@ -1463,9 +1617,11 @@ router.post('/notices/:id/edit', ensurePermission('notices.create'), async (req,
            requesting_organ = $4,
            block_start_date = $5,
            block_end_date = $6,
-           notice_type = $7
+           notice_type = $7,
+           auto_blocked_at = NULL,
+           auto_unblocked_at = NULL
        WHERE id = $8`,
-      [noticeCode, noticeName, processNumber || null, requestingOrgan || null, blockStartDate ? blockStartDate : null, blockEndDate ? blockEndDate : null, noticeType, noticeId]
+      [noticeCode, noticeName, processNumber || null, requestingOrgan || null, blockStartDate, blockEndDate, noticeType, noticeId]
     );
 
     await logAudit(pool, {
@@ -1476,9 +1632,52 @@ router.post('/notices/:id/edit', ensurePermission('notices.create'), async (req,
         noticeCode,
         noticeName,
         processNumber,
-        requestingOrgan
+        requestingOrgan,
+        blockStartDate,
+        blockEndDate,
       },
     });
+
+    // Se o ofício estava "Agendado" e o usuário removeu o agendamento futuro, aplica imediatamente
+    if (currentStatus === 'scheduled') {
+      const now = new Date();
+      const endAt = blockEndDate ? new Date(blockEndDate) : null;
+      const shouldActivateNow = noticeType !== 'unblock' && !blockStartDate && (!endAt || endAt > now);
+      const shouldUnblockNow = noticeType === 'unblock' && !blockStartDate && !blockEndDate;
+
+      if (shouldActivateNow || shouldUnblockNow) {
+        const tx = await pool.connect();
+        try {
+          await tx.query('BEGIN');
+          const domRes = await tx.query(
+            `UPDATE domains SET is_active = $1, blocked_at = CASE WHEN $1 THEN NOW() ELSE blocked_at END, updated_at = NOW()
+             WHERE notice_id = $2 AND is_active = $3`,
+            [shouldActivateNow, noticeId, !shouldActivateNow]
+          );
+          await tx.query(
+            `UPDATE ips SET is_active = $1, updated_at = NOW()
+             WHERE notice_id = $2 AND is_active = $3`,
+            [shouldActivateNow, noticeId, !shouldActivateNow]
+          );
+          await tx.query(
+            'UPDATE notices SET status = $1 WHERE id = $2',
+            [shouldActivateNow ? 'blocked' : 'unblocked', noticeId]
+          );
+          if (domRes.rowCount > 0) {
+            await createNextBlocklistVersion(tx, req.session.user.id, shouldActivateNow ? 'block-by-notice-edit' : 'unblock-by-notice-edit');
+          }
+          await tx.query('COMMIT');
+        } catch (txErr) {
+          await tx.query('ROLLBACK');
+          throw txErr;
+        } finally {
+          tx.release();
+        }
+      }
+    }
+
+    // Caso o novo horário agendado já esteja vencido, aplica imediatamente
+    await processScheduledNotices(pool);
 
     setFlash(req, 'success', 'Ofício editado com sucesso!');
     return res.redirect('/notices');
@@ -2330,6 +2529,7 @@ router.get('/notices', ensurePermission('notices'), async (req, res) => {
     pool.query(
       `SELECT n.id, n.notice_code, n.process_number, n.requesting_organ, n.original_file_name, n.created_at, n.uploaded_by, n.id as notice_id,
               n.status, n.informed_at, n.informed_by, n.notice_type, n.block_start_date, n.block_end_date,
+              n.auto_blocked_at, n.auto_unblocked_at,
               (SELECT username FROM users WHERE id = n.uploaded_by) as username,
               (SELECT username FROM users WHERE id = n.informed_by) as informer_username,
               COALESCE((SELECT COUNT(*) FROM domains d WHERE d.notice_id = n.id), 0) as total_domains,
@@ -2347,6 +2547,7 @@ router.get('/notices', ensurePermission('notices'), async (req, res) => {
     pool.query(
       `SELECT 
         COUNT(*) as total,
+        COUNT(*) FILTER (WHERE status = 'scheduled') as scheduled,
         COUNT(*) FILTER (WHERE status = 'blocked') as blocked,
         COUNT(*) FILTER (WHERE status = 'unblocked') as unblocked,
         COUNT(*) FILTER (WHERE status = 'informed') as informed
@@ -2366,6 +2567,7 @@ router.get('/notices', ensurePermission('notices'), async (req, res) => {
     flash,
     totals: {
       total: Number(stats.total || 0),
+      scheduled: Number(stats.scheduled || 0),
       blocked: Number(stats.blocked || 0),
       unblocked: Number(stats.unblocked || 0),
       informed: Number(stats.informed || 0)

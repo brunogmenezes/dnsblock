@@ -131,6 +131,7 @@
         flex-shrink: 0;
       }
       .history-milestone.done.stage-registered .history-milestone-dot { background: #64748b; }
+      .history-milestone.done.stage-scheduled .history-milestone-dot { background: #7c3aed; }
       .history-milestone.done.stage-blocked .history-milestone-dot { background: #f59e0b; }
       .history-milestone.done.stage-unblocked .history-milestone-dot { background: #0ea5e9; }
       .history-milestone.done.stage-informed .history-milestone-dot { background: #16a34a; }
@@ -179,6 +180,7 @@
         background: #64748b;
       }
       .history-event.stage-registered .history-event-dot { background: #64748b; box-shadow: 0 0 0 2px #cbd5e1; }
+      .history-event.stage-scheduled .history-event-dot { background: #7c3aed; box-shadow: 0 0 0 2px #ddd6fe; }
       .history-event.stage-blocked .history-event-dot { background: #f59e0b; box-shadow: 0 0 0 2px #fde68a; }
       .history-event.stage-unblocked .history-event-dot { background: #0ea5e9; box-shadow: 0 0 0 2px #bae6fd; }
       .history-event.stage-informed .history-event-dot { background: #16a34a; box-shadow: 0 0 0 2px #bbf7d0; }
@@ -261,8 +263,9 @@
         <div class="table-header">
           <h3>Ofícios Cadastrados</h3>
           <div style="display: flex; gap: 20px; align-items: center;">
-            <div class="status-legend" style="display: flex; gap: 12px; font-size: 0.85rem; background: var(--bg-soft); padding: 6px 12px; border-radius: var(--radius-sm); border: 1px solid var(--line);">
+            <div class="status-legend" style="display: flex; gap: 12px; font-size: 0.85rem; background: var(--bg-soft); padding: 6px 12px; border-radius: var(--radius-sm); border: 1px solid var(--line); flex-wrap: wrap;">
               <div style="display: flex; align-items: center; gap: 6px;"><span style="width: 8px; height: 8px; border-radius: 50%; background: var(--muted);"></span> Cadastrado</div>
+              <div style="display: flex; align-items: center; gap: 6px;"><span style="width: 8px; height: 8px; border-radius: 50%; background: #7c3aed;"></span> Agendado</div>
               <div style="display: flex; align-items: center; gap: 6px;"><span style="width: 8px; height: 8px; border-radius: 50%; background: #f59e0b;"></span> Bloqueado</div>
               <div style="display: flex; align-items: center; gap: 6px;"><span style="width: 8px; height: 8px; border-radius: 50%; background: var(--info);"></span> Desbloqueado</div>
               <div style="display: flex; align-items: center; gap: 6px;"><span style="width: 8px; height: 8px; border-radius: 50%; background: var(--success);"></span> Respondido</div>
@@ -296,16 +299,20 @@
               <label for="noticeName">Nome do Ofício <span style="color:var(--danger);">*</span></label>
               <input id="noticeName" name="noticeName" type="text" placeholder="Nome do ofício" required />
               
-              <div style="display:flex; gap:12px;">
-                <div style="flex:1;">
-                  <label for="blockStartDate">Início do Bloqueio (opcional)</label>
-                  <input id="blockStartDate" name="blockStartDate" type="date" />
+              <input type="hidden" id="addTzOffsetMinutes" name="tzOffsetMinutes" value="" />
+              <div style="display:flex; gap:12px; flex-wrap:wrap;">
+                <div style="flex:1; min-width:190px;">
+                  <label for="blockStartDate">Início do Bloqueio (Data e Hora — opcional)</label>
+                  <input id="blockStartDate" name="blockStartDate" type="datetime-local" />
                 </div>
-                <div style="flex:1;">
-                  <label for="blockEndDate">Término do Bloqueio (opcional)</label>
-                  <input id="blockEndDate" name="blockEndDate" type="date" />
+                <div style="flex:1; min-width:190px;">
+                  <label for="blockEndDate">Término / Desbloqueio (Data e Hora — opcional)</label>
+                  <input id="blockEndDate" name="blockEndDate" type="datetime-local" />
                 </div>
               </div>
+              <p style="margin:0; font-size:0.78rem; color:var(--muted); line-height:1.35;">
+                Quando preenchidos, o sistema bloqueia e/ou desbloqueia automaticamente os domínios e IPs vinculados nos horários definidos.
+              </p>
 
               <div style="margin: 10px 0;">
                 <label style="font-weight:600; display:block; margin-bottom:8px;">Tipo do Ofício:</label>
@@ -352,16 +359,20 @@
               <label for="editNoticeName">Nome do Ofício <span style="color:var(--danger);">*</span></label>
               <input id="editNoticeName" name="noticeName" type="text" placeholder="Nome do ofício" required />
               
-              <div style="display:flex; gap:12px;">
-                <div style="flex:1;">
-                  <label for="editBlockStartDate">Início do Bloqueio (opcional)</label>
-                  <input id="editBlockStartDate" name="blockStartDate" type="date" />
+              <input type="hidden" id="editTzOffsetMinutes" name="tzOffsetMinutes" value="" />
+              <div style="display:flex; gap:12px; flex-wrap:wrap;">
+                <div style="flex:1; min-width:190px;">
+                  <label for="editBlockStartDate">Início do Bloqueio (Data e Hora — opcional)</label>
+                  <input id="editBlockStartDate" name="blockStartDate" type="datetime-local" />
                 </div>
-                <div style="flex:1;">
-                  <label for="editBlockEndDate">Término do Bloqueio (opcional)</label>
-                  <input id="editBlockEndDate" name="blockEndDate" type="date" />
+                <div style="flex:1; min-width:190px;">
+                  <label for="editBlockEndDate">Término / Desbloqueio (Data e Hora — opcional)</label>
+                  <input id="editBlockEndDate" name="blockEndDate" type="datetime-local" />
                 </div>
               </div>
+              <p style="margin:0; font-size:0.78rem; color:var(--muted); line-height:1.35;">
+                Quando preenchidos, o sistema bloqueia e/ou desbloqueia automaticamente os domínios e IPs vinculados nos horários definidos.
+              </p>
 
               <div style="margin: 10px 0;">
                 <label style="font-weight:600; display:block; margin-bottom:8px;">Tipo do Ofício:</label>
@@ -469,13 +480,33 @@
                     </td>
                     <td style="text-align:center;">
                       <% if (notice.status === 'informed') { %>
-                        <span class="badge badge-success" title="Respondido em: <%= notice.informed_at ? new Date(notice.informed_at).toLocaleString('pt-BR') : '-' %>">Respondido</span>
+                        <span class="badge badge-success" title="Respondido em: <%= notice.informed_at ? new Date(notice.informed_at).toLocaleString('pt-BR', { timeZone: 'America/Sao_Paulo' }) : '-' %>">Respondido</span>
+                      <% } else if (notice.status === 'scheduled') { %>
+                        <span class="badge badge-scheduled">Agendado</span>
                       <% } else if (notice.status === 'unblocked') { %>
                         <span class="badge badge-info">Desbloqueado</span>
                       <% } else if (notice.status === 'blocked') { %>
                         <span class="badge badge-warning">Bloqueado</span>
                       <% } else { %>
                         <span class="badge badge-secondary">Cadastrado</span>
+                      <% } %>
+                      <% if (notice.block_start_date || notice.block_end_date) { %>
+                        <div style="margin-top:6px; font-size:0.72rem; line-height:1.35; color:var(--muted); text-align:left; background:var(--bg-soft); padding:4px 6px; border-radius:6px; border:1px solid var(--line);">
+                          <% if (notice.block_start_date) { %>
+                            <div title="<%= notice.auto_blocked_at ? 'Bloqueio automático executado em ' + new Date(notice.auto_blocked_at).toLocaleString('pt-BR', { timeZone: 'America/Sao_Paulo' }) : 'Aguardando horário de início' %>">
+                              <strong>Início:</strong>
+                              <span class="schedule-dt" data-iso="<%= new Date(notice.block_start_date).toISOString() %>"><%= new Date(notice.block_start_date).toLocaleString('pt-BR', { timeZone: 'America/Sao_Paulo', day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' }) %></span>
+                              <% if (notice.auto_blocked_at) { %><span style="color:var(--success);font-weight:700;"> ✓</span><% } %>
+                            </div>
+                          <% } %>
+                          <% if (notice.block_end_date) { %>
+                            <div title="<%= notice.auto_unblocked_at ? 'Desbloqueio automático executado em ' + new Date(notice.auto_unblocked_at).toLocaleString('pt-BR', { timeZone: 'America/Sao_Paulo' }) : 'Aguardando horário de término/desbloqueio' %>">
+                              <strong>Fim:</strong>
+                              <span class="schedule-dt" data-iso="<%= new Date(notice.block_end_date).toISOString() %>"><%= new Date(notice.block_end_date).toLocaleString('pt-BR', { timeZone: 'America/Sao_Paulo', day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' }) %></span>
+                              <% if (notice.auto_unblocked_at) { %><span style="color:var(--info);font-weight:700;"> ✓</span><% } %>
+                            </div>
+                          <% } %>
+                        </div>
                       <% } %>
                     </td>
                     <td style="text-align:center;">
@@ -506,7 +537,7 @@
                                 <span style="color: var(--muted); font-size: 0.75rem; font-style: italic; margin-top: 4px;">Adicione alvos para responder</span>
                               <% } %>
                             <% } %>
-                            <% if (!notice.status || notice.status === 'registered') { %>
+                            <% if (!notice.status || notice.status === 'registered' || notice.status === 'scheduled') { %>
                               <div style="display:flex;gap:4px;width:100%;margin-top:4px;">
                                 <button class="btn-secondary btn-edit-notice btn-action-compact" 
                                         data-notice-id="<%= notice.id %>" 
@@ -514,11 +545,11 @@
                                         data-process-number="<%= notice.process_number || '' %>"
                                         data-requesting-organ="<%= notice.requesting_organ || '' %>"
                                         data-notice-name="<%= notice.original_file_name %>"
-                                        data-block-start-date="<%= notice.block_start_date ? (d => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`)(new Date(notice.block_start_date)) : '' %>"
-                                        data-block-end-date="<%= notice.block_end_date ? (d => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`)(new Date(notice.block_end_date)) : '' %>"
+                                        data-block-start-date="<%= notice.block_start_date ? new Date(notice.block_start_date).toISOString() : '' %>"
+                                        data-block-end-date="<%= notice.block_end_date ? new Date(notice.block_end_date).toISOString() : '' %>"
                                         data-notice-type="<%= notice.notice_type || 'block' %>"
                                         style="flex:1;">Editar</button>
-                                <% if (hasPermission('notices.delete_full')) { %>
+                                <% if ((!notice.status || notice.status === 'registered') && hasPermission('notices.delete_full')) { %>
                                   <button class="btn-danger btn-delete-notice btn-action-compact" 
                                           data-notice-id="<%= notice.id %>" 
                                           data-notice-code="<%= notice.notice_code %>"
@@ -631,6 +662,7 @@
       <div class="modal-content" style="background:#fff;padding:32px 28px;border-radius:12px;width:95%;max-width:400px;box-shadow:var(--shadow-lg);position:relative;text-align:center;animation:modalIn 0.3s cubic-bezier(0.16, 1, 0.3, 1);">
         <h2 style="margin-top:0;margin-bottom:16px;font-size:1.4rem;">Resultado da Inserção</h2>
         <p style="margin-bottom:8px;"><strong>Ofício:</strong> <span id="result-notice-code"></span></p>
+        <div id="result-domains-schedule-note" style="display:none;margin-bottom:12px;padding:10px 12px;border-radius:8px;background:#f3e8ff;color:#6d28d9;border:1px solid #d8b4fe;font-size:0.84rem;font-weight:600;text-align:left;"></div>
         <div style="display:flex;flex-direction:column;gap:8px;text-align:left;background:var(--bg-soft);padding:16px;border-radius:8px;margin-bottom:24px;">
            <div style="display:flex;justify-content:space-between;"><span id="result-valid-label" style="color:var(--success);font-weight:600;">Válidos Inseridos:</span> <span id="result-valid" style="font-weight:700;"></span></div>
            <div style="display:flex;justify-content:space-between;"><span style="color:var(--danger);font-weight:600;">Inválidos Ignorados:</span> <span id="result-invalid" style="font-weight:700;"></span></div>
@@ -816,6 +848,7 @@
       <div class="modal-content" style="background:#fff;padding:32px 28px;border-radius:12px;width:95%;max-width:400px;box-shadow:var(--shadow-lg);position:relative;text-align:center;animation:modalIn 0.3s cubic-bezier(0.16, 1, 0.3, 1);">
         <h2 style="margin-top:0;margin-bottom:16px;font-size:1.4rem;">Resultado da Inserção</h2>
         <p style="margin-bottom:8px;"><strong>Ofício:</strong> <span id="result-ips-notice-code"></span></p>
+        <div id="result-ips-schedule-note" style="display:none;margin-bottom:12px;padding:10px 12px;border-radius:8px;background:#f3e8ff;color:#6d28d9;border:1px solid #d8b4fe;font-size:0.84rem;font-weight:600;text-align:left;"></div>
         <div style="display:flex;flex-direction:column;gap:8px;text-align:left;background:var(--bg-soft);padding:16px;border-radius:8px;margin-bottom:24px;">
            <div style="display:flex;justify-content:space-between;"><span id="result-ips-valid-label" style="color:var(--success);font-weight:600;">Válidos Processados:</span> <span id="result-ips-valid" style="font-weight:700;"></span></div>
            <div style="display:flex;justify-content:space-between;"><span style="color:var(--danger);font-weight:600;">Inválidos Ignorados:</span> <span id="result-ips-invalid" style="font-weight:700;"></span></div>
@@ -893,6 +926,55 @@
         window.showConfirm = showConfirm;
       })();
 
+      function toLocalDateTimeInputValue(isoStr) {
+        if (!isoStr) return '';
+        const d = new Date(isoStr);
+        if (Number.isNaN(d.getTime())) return '';
+        const pad = (n) => String(n).padStart(2, '0');
+        return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+      }
+
+      function syncNoticeTimezoneFields() {
+        const tzVal = String(new Date().getTimezoneOffset());
+        const addTz = document.getElementById('addTzOffsetMinutes');
+        const editTz = document.getElementById('editTzOffsetMinutes');
+        if (addTz) addTz.value = tzVal;
+        if (editTz) editTz.value = tzVal;
+      }
+
+      document.addEventListener('DOMContentLoaded', function() {
+        syncNoticeTimezoneFields();
+        document.querySelectorAll('.schedule-dt[data-iso]').forEach(function(el) {
+          const d = new Date(el.getAttribute('data-iso'));
+          if (!Number.isNaN(d.getTime())) {
+            el.textContent = d.toLocaleString('pt-BR', {
+              day: '2-digit',
+              month: '2-digit',
+              hour: '2-digit',
+              minute: '2-digit'
+            });
+          }
+        });
+
+        ['form-add-notice', 'form-edit-notice'].forEach(function(formId) {
+          const formEl = document.getElementById(formId);
+          if (!formEl) return;
+          formEl.addEventListener('submit', function(ev) {
+            syncNoticeTimezoneFields();
+            const startInput = formEl.querySelector('input[name="blockStartDate"]');
+            const endInput = formEl.querySelector('input[name="blockEndDate"]');
+            if (startInput && endInput && startInput.value && endInput.value) {
+              if (new Date(endInput.value) < new Date(startInput.value)) {
+                ev.preventDefault();
+                if (typeof window.showAppAlert === 'function') {
+                  window.showAppAlert('Período inválido', 'A data/hora de término deve ser igual ou posterior à data/hora de início.');
+                }
+              }
+            }
+          });
+        });
+      });
+
       // ============================================================
       // DELEGAÇÃO DE CLIQUES - registrada primeiro para ser robusta
       // ============================================================
@@ -901,6 +983,7 @@
         const editBtn = e.target.closest('.btn-edit-notice');
         if (editBtn) {
           e.stopPropagation();
+          syncNoticeTimezoneFields();
           const noticeId = editBtn.getAttribute('data-notice-id');
           const noticeCode = editBtn.getAttribute('data-notice-code');
           const processNumber = editBtn.getAttribute('data-process-number');
@@ -917,8 +1000,8 @@
           setVal('editProcessNumber', processNumber);
           setVal('editRequestingOrgan', requestingOrgan);
           setVal('editNoticeName', noticeName);
-          setVal('editBlockStartDate', blockStartDate);
-          setVal('editBlockEndDate', blockEndDate);
+          setVal('editBlockStartDate', toLocalDateTimeInputValue(blockStartDate));
+          setVal('editBlockEndDate', toLocalDateTimeInputValue(blockEndDate));
           const typeBlock = document.getElementById('editNoticeTypeBlock');
           const typeUnblock = document.getElementById('editNoticeTypeUnblock');
           if (noticeType === 'unblock') { if (typeUnblock) typeUnblock.checked = true; }
@@ -1139,10 +1222,25 @@
                 resultExists.textContent = data.registeredCount || 0;
                 
                 const resultValidLabel = document.getElementById('result-valid-label');
-                if (data.noticeType === 'unblock') {
-                  resultValidLabel.textContent = 'Válidos Desbloqueados:';
+                const scheduleNote = document.getElementById('result-domains-schedule-note');
+                if (data.scheduled) {
+                  resultValidLabel.textContent = 'Válidos Agendados:';
+                  if (scheduleNote) {
+                    const whenStr = data.scheduledFor ? new Date(data.scheduledFor).toLocaleString('pt-BR') : '';
+                    const actionWord = data.noticeType === 'unblock' ? 'desbloqueio' : 'bloqueio';
+                    scheduleNote.textContent = `Agendado! O ${actionWord} automático será executado em ${whenStr}.`;
+                    scheduleNote.style.display = 'block';
+                  }
                 } else {
-                  resultValidLabel.textContent = 'Válidos Inseridos:';
+                  if (scheduleNote) {
+                    scheduleNote.style.display = 'none';
+                    scheduleNote.textContent = '';
+                  }
+                  if (data.noticeType === 'unblock') {
+                    resultValidLabel.textContent = 'Válidos Desbloqueados:';
+                  } else {
+                    resultValidLabel.textContent = 'Válidos Inseridos:';
+                  }
                 }
 
                 modalResultDomains.style.display = 'flex';
@@ -1309,10 +1407,25 @@
                 resultIpsExists.textContent = data.registeredCount || 0;
                 
                 const resultIpsValidLabel = document.getElementById('result-ips-valid-label');
-                if (data.noticeType === 'unblock') {
-                  resultIpsValidLabel.textContent = 'Válidos Desbloqueados:';
+                const scheduleIpsNote = document.getElementById('result-ips-schedule-note');
+                if (data.scheduled) {
+                  resultIpsValidLabel.textContent = 'Válidos Agendados:';
+                  if (scheduleIpsNote) {
+                    const whenStr = data.scheduledFor ? new Date(data.scheduledFor).toLocaleString('pt-BR') : '';
+                    const actionWord = data.noticeType === 'unblock' ? 'desbloqueio' : 'bloqueio';
+                    scheduleIpsNote.textContent = `Agendado! O ${actionWord} automático será executado em ${whenStr}.`;
+                    scheduleIpsNote.style.display = 'block';
+                  }
                 } else {
-                  resultIpsValidLabel.textContent = 'Válidos Inseridos:';
+                  if (scheduleIpsNote) {
+                    scheduleIpsNote.style.display = 'none';
+                    scheduleIpsNote.textContent = '';
+                  }
+                  if (data.noticeType === 'unblock') {
+                    resultIpsValidLabel.textContent = 'Válidos Desbloqueados:';
+                  } else {
+                    resultIpsValidLabel.textContent = 'Válidos Inseridos:';
+                  }
                 }
 
                 modalResultIps.style.display = 'flex';
@@ -1672,6 +1785,7 @@
 
             function renderStatusBadgeHtml(status) {
               if (status === 'informed') return '<span class="badge badge-success">Respondido</span>';
+              if (status === 'scheduled') return '<span class="badge badge-scheduled">Agendado</span>';
               if (status === 'unblocked') return '<span class="badge badge-info">Desbloqueado</span>';
               if (status === 'blocked') return '<span class="badge badge-warning">Bloqueado</span>';
               return '<span class="badge badge-secondary">Cadastrado</span>';
@@ -1741,6 +1855,9 @@
                     const informedAtNote = ev.meta && ev.meta.informedAt
                       ? `<div style="font-size:0.78rem;color:#15803d;margin-bottom:6px;font-weight:600;">Data da resposta informada: ${escapeHtml(formatDateTimePtBr(ev.meta.informedAt))}</div>`
                       : '';
+                    const scheduledAtNote = ev.meta && ev.meta.scheduledFor
+                      ? `<div style="font-size:0.78rem;color:#6d28d9;margin-bottom:6px;font-weight:600;">Horário agendado: ${escapeHtml(formatDateTimePtBr(ev.meta.scheduledFor))}</div>`
+                      : '';
                     const ipMeta = ev.ipAddress
                       ? `<span><strong>IP:</strong> ${escapeHtml(ev.ipAddress)}</span>`
                       : '';
@@ -1753,6 +1870,7 @@
                         </div>
                         <p class="history-event-desc">${escapeHtml(ev.description)}</p>
                         ${informedAtNote}
+                        ${scheduledAtNote}
                         <div class="history-event-meta">
                           <span><strong>Por:</strong> ${escapeHtml(ev.user || 'Sistema')}</span>
                           ${ipMeta}

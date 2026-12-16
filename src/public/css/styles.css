@@ -693,6 +693,7 @@ tbody tr:hover {
 }
 
 .badge-secondary { background: var(--bg-soft); color: var(--muted); }
+.badge-scheduled { background: #f3e8ff; color: #6d28d9; border: 1px solid #d8b4fe; }
 .badge-warning { background: #fffbeb; color: #92400e; border: 1px solid #fef3c7; }
 .badge-success { background: #d1fae5; color: #065f46; border: 1px solid #a7f3d0; }
 .badge-info { background: var(--brand-light); color: var(--brand); border: 1px solid var(--brand); }
@@ -716,6 +717,9 @@ tr.status-informed:hover { background-color: rgba(16, 185, 129, 0.08) !important
 
 tr.status-blocked { background-color: rgba(245, 158, 11, 0.04); }
 tr.status-blocked:hover { background-color: rgba(245, 158, 11, 0.08) !important; }
+
+tr.status-scheduled { background-color: rgba(124, 58, 237, 0.04); }
+tr.status-scheduled:hover { background-color: rgba(124, 58, 237, 0.08) !important; }
 
 tr.status-registered { background-color: transparent; }
 
