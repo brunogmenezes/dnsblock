@@ -2698,6 +2698,7 @@ async function runDomainExtractionPipeline(rawText, { isExcel = false, pdfBuffer
   let aiModel = null;
   let aiMode = null;
   let aiWarning = null;
+  let chunksProcessed = 0;
 
   if ((process.env.GEMINI_API_KEY || '').trim()) {
     try {
@@ -2705,10 +2706,11 @@ async function runDomainExtractionPipeline(rawText, { isExcel = false, pdfBuffer
       rawDomains = aiResult.domains || [];
       aiModel = aiResult.model || null;
       aiMode = aiResult.mode || null;
+      chunksProcessed = aiResult.chunksProcessed || 1;
       usedAI = true;
       if (aiResult.truncated) {
         aiWarning =
-          'O documento é muito extenso e a resposta da IA atingiu o limite máximo de saída (MAX_TOKENS). Confira se os últimos domínios foram incluídos.';
+          'Um ou mais trechos atingiram o limite máximo de saída (MAX_TOKENS). Confira se todos os domínios foram incluídos.';
       }
     } catch (aiErr) {
       aiWarning = aiErr.message || 'Falha na comunicação com a IA.';
@@ -2727,12 +2729,16 @@ async function runDomainExtractionPipeline(rawText, { isExcel = false, pdfBuffer
     extractionMethod: usedAI ? 'ai' : 'regex',
     aiModel,
     aiMode,
+    chunksProcessed,
     aiWarning,
   };
 }
 
 // Rota para extrair domínios de um arquivo PDF
 router.post('/api/domains/extract-pdf', ensureAuthenticated, memoryUpload.single('pdfFile'), async (req, res) => {
+  req.setTimeout(10 * 60 * 1000);
+  res.setTimeout(10 * 60 * 1000);
+
   if (!req.file) {
     return res.status(400).json({ error: 'Nenhum arquivo enviado.' });
   }
@@ -2756,6 +2762,7 @@ router.post('/api/domains/extract-pdf', ensureAuthenticated, memoryUpload.single
       extractionMethod: result.extractionMethod,
       aiModel: result.aiModel,
       aiMode: result.aiMode,
+      chunksProcessed: result.chunksProcessed,
       aiWarning: result.aiWarning,
     });
   } catch (error) {
@@ -2765,6 +2772,9 @@ router.post('/api/domains/extract-pdf', ensureAuthenticated, memoryUpload.single
 });
 
 router.post('/api/domains/extract-from-attachment', ensurePermission('dashboard'), async (req, res) => {
+  req.setTimeout(10 * 60 * 1000);
+  res.setTimeout(10 * 60 * 1000);
+
   try {
     const { fileId } = req.body;
     if (!fileId) return res.status(400).json({ error: 'ID do arquivo não informado.' });
@@ -2805,6 +2815,7 @@ router.post('/api/domains/extract-from-attachment', ensurePermission('dashboard'
       extractionMethod: result.extractionMethod,
       aiModel: result.aiModel,
       aiMode: result.aiMode,
+      chunksProcessed: result.chunksProcessed,
       aiWarning: result.aiWarning,
     });
   } catch (error) {

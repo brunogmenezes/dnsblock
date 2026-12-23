@@ -1620,7 +1620,8 @@
                       pdfExtractionStatus.style.color = '#065f46';
                       pdfExtractionStatus.style.border = '1px solid #a7f3d0';
                       const modeNote = data.aiMode === 'pdf-multimodal' ? ' — leitura visual PDF' : '';
-                      pdfExtractionStatus.textContent = `Extração realizada via IA (${data.aiModel || 'Gemini'}${modeNote}).`;
+                      const chunksNote = data.chunksProcessed > 1 ? `, ${data.chunksProcessed} blocos` : '';
+                      pdfExtractionStatus.textContent = `Extração realizada via IA (${data.aiModel || 'Gemini'}${modeNote}${chunksNote}).`;
                     }
                   }
 
