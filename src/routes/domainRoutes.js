@@ -467,10 +467,13 @@ const storage = multer.diskStorage({
   },
 });
 
+const MAX_UPLOAD_SIZE_MB = Math.max(1, Number(process.env.MAX_UPLOAD_SIZE_MB || 100));
+const MAX_MEMORY_UPLOAD_SIZE_MB = Math.max(1, Number(process.env.MAX_MEMORY_UPLOAD_SIZE_MB || 50));
+
 const upload = multer({
   storage,
   limits: {
-    fileSize: 20 * 1024 * 1024,
+    fileSize: MAX_UPLOAD_SIZE_MB * 1024 * 1024,
   },
 });
 
@@ -2601,7 +2604,7 @@ router.post('/domains/check-exists', ensureAuthenticated, async (req, res) => {
 
 const memoryUpload = multer({
   storage: multer.memoryStorage(),
-  limits: { fileSize: 10 * 1024 * 1024 } // Limite de 10MB para PDFs
+  limits: { fileSize: MAX_MEMORY_UPLOAD_SIZE_MB * 1024 * 1024 } // Limite configurável para PDFs em memória
 });
 
 const NON_DOMAIN_EXTENSIONS = new Set([

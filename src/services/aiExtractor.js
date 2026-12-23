@@ -13,6 +13,7 @@ const DEFAULT_MODEL_CANDIDATES = [
 
 const MODEL_CACHE_TTL_MS = 30 * 60 * 1000;
 const MAX_INLINE_PDF_BYTES = 19 * 1024 * 1024;
+const MAX_FILE_API_PDF_BYTES = 50 * 1024 * 1024;
 
 let cachedModels = {
   apiKeyPrefix: null,
@@ -317,6 +318,61 @@ async function runGeminiCall({
   );
 }
 
+async function uploadPdfToGeminiFilesApi(apiKey, pdfBuffer) {
+  const uploadRes = await fetch(
+    `https://generativelanguage.googleapis.com/upload/v1beta/files?uploadType=media&key=${encodeURIComponent(apiKey)}`,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/pdf',
+        'X-Goog-Upload-Protocol': 'raw',
+      },
+      body: pdfBuffer,
+    }
+  );
+
+  if (!uploadRes.ok) {
+    const errText = await uploadRes.text().catch(() => '');
+    throw new Error(`Falha ao enviar PDF grande para a Files API do Gemini (${uploadRes.status}): ${errText}`);
+  }
+
+  const uploadJson = await uploadRes.json();
+  let fileInfo = uploadJson.file || uploadJson;
+  if (!fileInfo || !fileInfo.uri || !fileInfo.name) {
+    throw new Error('Resposta inválida da Files API do Gemini ao enviar PDF.');
+  }
+
+  // Aguarda processamento caso o arquivo ainda não esteja ACTIVE
+  for (let i = 0; i < 15 && fileInfo.state === 'PROCESSING'; i++) {
+    await sleep(2000);
+    const checkRes = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/${fileInfo.name}?key=${encodeURIComponent(apiKey)}`
+    );
+    if (checkRes.ok) {
+      const checkJson = await checkRes.json();
+      fileInfo = checkJson.file || checkJson;
+    }
+  }
+
+  if (fileInfo.state === 'FAILED') {
+    throw new Error('O Gemini falhou ao processar o arquivo PDF enviado.');
+  }
+
+  return fileInfo;
+}
+
+async function deleteGeminiUploadedFile(apiKey, fileName) {
+  if (!fileName) return;
+  try {
+    await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/${fileName}?key=${encodeURIComponent(apiKey)}`,
+      { method: 'DELETE' }
+    );
+  } catch (err) {
+    console.warn('Não foi possível remover arquivo temporário no Gemini:', err.message);
+  }
+}
+
 /**
  * Serviço de Extração de Domínios via IA (Google Gemini)
  * @param {string} text Texto extraído do documento
@@ -341,18 +397,20 @@ async function extractDomainsWithAI(text, options = {}) {
   ];
 
   const meaningfulText = stripPdfPageMarkers(text);
-  const canUseMultimodalPdf =
-    Buffer.isBuffer(options.pdfBuffer) &&
-    options.pdfBuffer.length > 0 &&
-    options.pdfBuffer.length <= MAX_INLINE_PDF_BYTES;
+  const hasPdfBuffer = Buffer.isBuffer(options.pdfBuffer) && options.pdfBuffer.length > 0;
+  const canUseInlinePdf = hasPdfBuffer && options.pdfBuffer.length <= MAX_INLINE_PDF_BYTES;
+  const canUseFileApiPdf =
+    hasPdfBuffer &&
+    options.pdfBuffer.length > MAX_INLINE_PDF_BYTES &&
+    options.pdfBuffer.length <= MAX_FILE_API_PDF_BYTES;
+  const canUseMultimodalPdf = canUseInlinePdf || canUseFileApiPdf;
 
-  const pdfTooLargeForInline =
-    Buffer.isBuffer(options.pdfBuffer) && options.pdfBuffer.length > MAX_INLINE_PDF_BYTES;
+  const pdfTooLarge = hasPdfBuffer && options.pdfBuffer.length > MAX_FILE_API_PDF_BYTES;
 
   if (meaningfulText.length === 0 && !canUseMultimodalPdf) {
-    if (pdfTooLargeForInline) {
+    if (pdfTooLarge) {
       throw new Error(
-        `PDF baseado em imagem excede o limite de ${(MAX_INLINE_PDF_BYTES / (1024 * 1024)).toFixed(0)}MB para leitura visual via IA.`
+        `PDF baseado em imagem excede o limite de ${(MAX_FILE_API_PDF_BYTES / (1024 * 1024)).toFixed(0)}MB para leitura visual via IA.`
       );
     }
     return { domains: [], model: 'none', mode: 'empty' };
@@ -385,15 +443,53 @@ Sua tarefa:
 6. Retornar APENAS a lista completa de domínios, um por linha, sem numeração, sem marcadores, sem blocos de código e sem explicações.
 `.trim();
 
-  const buildPdfPayload = () => [
-    baseInstructions,
-    {
-      inlineData: {
-        mimeType: 'application/pdf',
-        data: options.pdfBuffer.toString('base64'),
-      },
-    },
-  ];
+  const runMultimodalPdfExtraction = async (labelPrefix) => {
+    const sizeMb = (options.pdfBuffer.length / (1024 * 1024)).toFixed(2);
+    if (canUseInlinePdf) {
+      const requestContent = [
+        baseInstructions,
+        {
+          inlineData: {
+            mimeType: 'application/pdf',
+            data: options.pdfBuffer.toString('base64'),
+          },
+        },
+      ];
+      return runGeminiCall({
+        genAI,
+        keyPrefix,
+        modelNames,
+        safetySettings,
+        requestContent,
+        modeLabel: `${labelPrefix} ${sizeMb}MB`,
+      });
+    }
+
+    // PDF entre 19MB e 50MB: envia via Gemini Files API e remove ao concluir
+    console.log(`Enviando PDF grande (${sizeMb} MB) para a Files API do Gemini...`);
+    const uploaded = await uploadPdfToGeminiFilesApi(apiKey, options.pdfBuffer);
+    try {
+      const requestContent = [
+        baseInstructions,
+        {
+          fileData: {
+            mimeType: 'application/pdf',
+            fileUri: uploaded.uri,
+          },
+        },
+      ];
+      return await runGeminiCall({
+        genAI,
+        keyPrefix,
+        modelNames,
+        safetySettings,
+        requestContent,
+        modeLabel: `${labelPrefix} FilesAPI ${sizeMb}MB`,
+      });
+    } finally {
+      await deleteGeminiUploadedFile(apiKey, uploaded.name);
+    }
+  };
 
   // Se não há texto real (ex.: PDF composto por imagens/escaneado, onde pdf-parse retorna apenas "-- 1 of N --"),
   // envia o PDF diretamente para leitura multimodal pelo Gemini.
@@ -402,14 +498,7 @@ Sua tarefa:
     console.log(
       `PDF sem camada de texto útil (${meaningfulText.length} chars após limpar marcadores). Usando leitura visual/multimodal (${sizeMb} MB)...`
     );
-    const pdfRes = await runGeminiCall({
-      genAI,
-      keyPrefix,
-      modelNames,
-      safetySettings,
-      requestContent: buildPdfPayload(),
-      modeLabel: `PDF multimodal ${sizeMb}MB`,
-    });
+    const pdfRes = await runMultimodalPdfExtraction('PDF multimodal');
     return { ...pdfRes, mode: 'pdf-multimodal' };
   }
 
@@ -434,14 +523,7 @@ Sua tarefa:
     console.log(
       `Extração por texto retornou 0 domínios. Tentando leitura visual/multimodal do PDF (${sizeMb} MB)...`
     );
-    const pdfRes = await runGeminiCall({
-      genAI,
-      keyPrefix,
-      modelNames,
-      safetySettings,
-      requestContent: buildPdfPayload(),
-      modeLabel: `PDF multimodal fallback ${sizeMb}MB`,
-    });
+    const pdfRes = await runMultimodalPdfExtraction('PDF multimodal fallback');
     return { ...pdfRes, mode: 'pdf-multimodal' };
   }
 
